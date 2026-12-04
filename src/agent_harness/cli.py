@@ -40,6 +40,9 @@ CLI_CMD = os.environ.get("HARNESS_CLI_CMD", "agent-harness").strip() or "agent-h
 
 from agent_harness import __version__
 from agent_harness.core import capability as cap
+from agent_harness.core import doctor as doctor_core
+from agent_harness.core import inspect_repo as inspect_core
+from agent_harness.core import layout as layout_core
 from agent_harness.core import runner as runner_core
 from agent_harness.core import security as sec
 from agent_harness.core.glob_match import (
@@ -55,6 +58,7 @@ from agent_harness.core.glob_match import (
 )
 from agent_harness.core.ports import (
     DispatchGrant,
+    HarnessError,
     LeaseConflictError,
     TaskBoardProvider,
     TaskSpec,
@@ -139,8 +143,61 @@ def default_root() -> pathlib.Path:
 # Runtime state location: <git-common-dir>/harness/ (shared by every worktree)
 # ---------------------------------------------------------------------------
 
-_STATE_DIR_CACHE: dict[tuple[str, str], pathlib.Path] = {}
+_STATE_DIR_CACHE: dict[tuple[str, str, str, str], pathlib.Path] = {}
 _MIGRATED: set[str] = set()
+
+
+def resolve_layout(root: pathlib.Path) -> layout_core.ProjectLayout | None:
+    """Resolve the active `ProjectLayout` via `ProjectResolver` (returns None if unconfigured)."""
+    try:
+        return layout_core.ProjectResolver().resolve(root)
+    except Exception:
+        return None
+
+
+def _harness_home(root: pathlib.Path, layout: layout_core.ProjectLayout | None = None) -> pathlib.Path:
+    lay = layout if layout is not None else resolve_layout(root)
+    return lay.harness_home if lay is not None else (root / HARNESS_DIR_NAME)
+
+
+def _tasks_dir(root: pathlib.Path, layout: layout_core.ProjectLayout | None = None) -> pathlib.Path:
+    lay = layout if layout is not None else resolve_layout(root)
+    return lay.tasks_dir if lay is not None else (root / DOCS_TASKS_DIR)
+
+
+def _worktrees_dir(root: pathlib.Path, layout: layout_core.ProjectLayout | None = None) -> str:
+    lay = layout if layout is not None else resolve_layout(root)
+    return str(lay.worktrees_dir) if lay is not None else WORKTREES_DIR_NAME
+
+
+def _resolve_plan_doc_path(
+    root: pathlib.Path,
+    plan_doc: str,
+    *,
+    layout: layout_core.ProjectLayout | None = None,
+) -> pathlib.Path:
+    """Resolve a task's `plan_doc` path across in-repo, hidden, external-docs, and stealth profiles."""
+    if not plan_doc:
+        return root
+    p = pathlib.Path(plan_doc).expanduser()
+    if p.is_absolute():
+        return p
+    direct = root / p
+    if direct.is_file():
+        return direct
+    lay = layout if layout is not None else resolve_layout(root)
+    if lay is not None:
+        norm = normalize_pattern(plan_doc)
+        default_docs = (lay.repo_root / "docs").resolve()
+        if lay.docs_dir.resolve() != default_docs:
+            if norm.startswith("docs/"):
+                return lay.docs_dir / norm[len("docs/"):]
+            if lay.is_stealth and not (lay.profile == "in-repo-untracked" and norm.startswith(".harness/")):
+                return lay.docs_dir / norm
+            candidate = lay.docs_dir / norm
+            if candidate.is_file():
+                return candidate
+    return direct
 
 
 def _git_common_dir(root: pathlib.Path) -> pathlib.Path | None:
@@ -165,17 +222,27 @@ def state_dir(root: pathlib.Path) -> pathlib.Path:
     """Runtime state directory (state.json, STATUS.md, events.jsonl, receipts/, .lock).
 
     Resolution order: `$HARNESS_STATE_DIR` (also set by the global `--state-dir` flag) ->
-    `<git-common-dir>/harness/` -> `<root>/.harness/` when the root is not a git repository.
+    stealth/custom `ProjectLayout.state_dir` -> `<git-common-dir>/harness/` ->
+    `<root>/.harness/` when the root is not a git repository.
     The first resolution per process migrates legacy `.harness/` runtime files losslessly.
     """
     override = os.environ.get(STATE_DIR_ENV, "").strip()
-    key = (str(root), override)
+    lay = None if override else resolve_layout(root)
+    lay_profile = lay.profile if lay is not None else ""
+    lay_state = str(lay.state_dir) if lay is not None else ""
+    key = (str(root), override, lay_profile, lay_state)
     cached = _STATE_DIR_CACHE.get(key)
     if cached is not None:
         return cached
     if override:
         target = pathlib.Path(override).expanduser()
         target = (target if target.is_absolute() else pathlib.Path.cwd() / target).resolve()
+        cacheable = True
+    elif lay is not None and (
+        lay.is_stealth
+        or (isinstance(lay.config.get("storage"), dict) and bool(lay.config["storage"].get("state_dir")))
+    ):
+        target = lay.state_dir
         cacheable = True
     else:
         common = _git_common_dir(root)
@@ -358,6 +425,23 @@ def spec_to_legacy_task(spec: TaskSpec) -> dict[str, Any]:
     return task
 
 
+def _local_config_path(root: pathlib.Path) -> pathlib.Path:
+    """Locate workspace-local `local.json` across worktree, ProjectLayout harness_home, or main checkout."""
+    direct = root / LOCAL_CONFIG_REL
+    if direct.is_file():
+        return direct
+    lay = resolve_layout(root)
+    if lay is not None:
+        ext_local = lay.harness_home / "local.json"
+        if ext_local.is_file():
+            return ext_local
+    main_root = main_checkout_root(root)
+    main_local = main_root / LOCAL_CONFIG_REL
+    if main_local.is_file():
+        return main_local
+    return direct
+
+
 def _config_root(root: pathlib.Path) -> pathlib.Path:
     """Return directory containing `.harness/local.json` (prefer root, fallback to main checkout)."""
     if (root / LOCAL_CONFIG_REL).is_file():
@@ -369,7 +453,7 @@ def _config_root(root: pathlib.Path) -> pathlib.Path:
 
 
 def _local_provider_config(root: pathlib.Path) -> tuple[str | None, str | None]:
-    cfg_path = _config_root(root) / LOCAL_CONFIG_REL
+    cfg_path = _local_config_path(root)
     if not cfg_path.is_file():
         return None, None
     try:
@@ -400,11 +484,22 @@ def _has_explicit_coordinator_uri(root: pathlib.Path, uri: str | None = None) ->
 
 
 def _board_active(root: pathlib.Path, uri: str | None = None) -> bool:
-    return _has_explicit_board_uri(root, uri) or (root / DOCS_TASKS_DIR).is_dir()
+    if _has_explicit_board_uri(root, uri):
+        return True
+    lay = resolve_layout(root)
+    if lay is not None and lay.tasks_dir.is_dir():
+        return True
+    return (root / DOCS_TASKS_DIR).is_dir()
 
 
 def board_for(root: pathlib.Path, uri: str | None = None) -> TaskBoardProvider:
-    resolved_uri = uri or resolve_provider_uris(root=_config_root(root))[0]
+    if uri or _has_explicit_board_uri(root, uri):
+        resolved_uri = uri or resolve_provider_uris(root=_config_root(root))[0]
+        return load_board_provider(resolved_uri, root=root)
+    lay = resolve_layout(root)
+    if lay is not None:
+        return MarkdownBoardProvider(lay.tasks_dir)
+    resolved_uri = resolve_provider_uris(root=_config_root(root))[0]
     return load_board_provider(resolved_uri, root=root)
 
 
@@ -423,13 +518,16 @@ def _capability_runtime(raw: str | None) -> str:
 
 
 def _capability_config(root: pathlib.Path, env: dict[str, str] | None = None) -> cap.CapabilityConfig:
-    """Load capabilities.json merged with workspace-local `.harness/local.json` and env overrides."""
+    """Load capabilities.json merged with workspace-local `local.json` and env overrides."""
     env_map = os.environ if env is None else env
-    cfg_candidate = root / HARNESS_DIR_NAME / "capabilities.json"
+    hdir = _harness_home(root)
+    cfg_candidate = hdir / "capabilities.json"
+    if not cfg_candidate.is_file():
+        cfg_candidate = root / HARNESS_DIR_NAME / "capabilities.json"
     cfg_path = cfg_candidate if cfg_candidate.is_file() else cap.DEFAULT_CONFIG_PATH
     if env_map.get("HARNESS_LOCAL_CONFIG"):
         return cap.load_capability_config(cfg_path, local_path=None, env=env_map)
-    local_candidate = _config_root(root) / LOCAL_CONFIG_REL
+    local_candidate = _local_config_path(root)
     return cap.load_capability_config(cfg_path, local_path=local_candidate, env=env_map)
 
 
@@ -592,28 +690,36 @@ def _task_dict_to_spec(task: dict[str, Any]) -> TaskSpec:
 
 
 def load_tasks_and_routing(root: pathlib.Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Resolve tasks via PluginRegistry (explicit URI > legacy tasks.json fallback > docs/tasks/*.md)."""
-    hdir = root / HARNESS_DIR_NAME
+    """Resolve tasks via PluginRegistry & ProjectLayout (explicit URI > legacy tasks.json > tasks_dir/*.md)."""
+    lay = resolve_layout(root)
+    hdir = _harness_home(root, lay)
+    tasks_dir = _tasks_dir(root, lay)
+    legacy_tasks_path = hdir / TASKS_FILE_NAME
+    if not legacy_tasks_path.exists():
+        legacy_tasks_path = root / HARNESS_DIR_NAME / TASKS_FILE_NAME
+
     if _has_explicit_board_uri(root):
         tasks_doc = {
-            "project": root.name,
+            "project": lay.project_name if lay is not None else root.name,
             "schema_version": "2.0.0",
             "board_source": "provider",
             "tasks": [spec_to_legacy_task(t) for t in board_for(root).list_tasks()],
         }
-    elif (hdir / TASKS_FILE_NAME).exists():
-        tasks_doc = load_json(hdir / TASKS_FILE_NAME)
+    elif legacy_tasks_path.exists():
+        tasks_doc = load_json(legacy_tasks_path)
         tasks_doc.setdefault("board_source", "legacy_json")
-    elif (root / DOCS_TASKS_DIR).is_dir():
+    elif tasks_dir.is_dir() or (root / DOCS_TASKS_DIR).is_dir():
         tasks_doc = {
-            "project": root.name,
+            "project": lay.project_name if lay is not None else root.name,
             "schema_version": "2.0.0",
             "board_source": "provider",
             "tasks": [spec_to_legacy_task(t) for t in board_for(root).list_tasks()],
         }
     else:
-        raise FileNotFoundError(f"No task board: neither {hdir / TASKS_FILE_NAME} nor {root / DOCS_TASKS_DIR}")
+        raise FileNotFoundError(f"No task board: neither {hdir / TASKS_FILE_NAME} nor {tasks_dir}")
     routing_path = hdir / ROUTING_FILE_NAME
+    if not routing_path.exists():
+        routing_path = root / HARNESS_DIR_NAME / ROUTING_FILE_NAME
     if routing_path.exists():
         routing_doc = load_json(routing_path)
         routing_doc["_source"] = "routing_json"
@@ -631,7 +737,9 @@ def load_tasks_and_routing(root: pathlib.Path) -> tuple[dict[str, Any], dict[str
                 rec = cap.default_selector_for_level(eco, eff, cfg)
                 effort_map[eff] = {"model": rec.selector, "effort": rec.effort}
             routing_doc["ecosystems"][eco] = {"effort_to_model": effort_map}
-        adapters = load_runtime_adapters(_config_root(root) / HARNESS_DIR_NAME)
+        adapters = load_runtime_adapters(hdir)
+        if not adapters:
+            adapters = load_runtime_adapters(_config_root(root) / HARNESS_DIR_NAME)
         routing_doc["_local_adapters"] = adapters
         for eco, mapping in adapters.items():
             routing_doc["ecosystems"][eco] = {"effort_to_model": {e: {"model": str(m)} for e, m in mapping.items()}}
@@ -755,11 +863,18 @@ def _git_merged_tasks(
 ) -> dict[str, dict[str, Any]]:
     """Reconstruct merged task commits from first-parent history on the protected branch.
 
-    Extracts `Harness-Task: <ID>` trailers (authoritative) and legacy `Merge task/<id>`
-    subjects (fallback for pre-v2 merges). Returns newest merge commit per task ID.
+    Supports all 3 trailer proof modes (`commit`, `git-notes`, `external-ledger`) plus
+    legacy `Merge task/<id>` subjects. Returns newest merge commit per task ID.
     """
     if not _git_repo(root):
         return {}
+    lay = resolve_layout(root)
+    trailer_mode = lay.trailers if lay is not None else "commit"
+    ledger_map = (
+        sec.ledger_by_commit(lay.external_ledger_path)
+        if (trailer_mode == "external-ledger" and lay is not None)
+        else {}
+    )
     protected = protected_branch or load_governance(root).get("protected_branch", "main")
     ref: str | None = None
     for candidate in (f"refs/heads/{protected}", f"refs/remotes/origin/{protected}", "HEAD"):
@@ -783,6 +898,15 @@ def _git_merged_tasks(
         sha = sha.strip()
         trailers = parse_trailers(body)
         trailer_tid = trailers.get("Harness-Task")
+        if not trailer_tid and trailer_mode == "external-ledger":
+            ledger_entry = ledger_map.get(sha.lower())
+            if ledger_entry and str(ledger_entry.get("task_id", "")).strip():
+                trailer_tid = str(ledger_entry["task_id"]).strip()
+        elif not trailer_tid and trailer_mode == "git-notes":
+            note_trailers = sec.read_git_note(root, sha)
+            if note_trailers.get("Harness-Task"):
+                trailer_tid = note_trailers["Harness-Task"]
+                trailers = {**trailers, **note_trailers}
         has_trailer = bool(trailer_tid)
         tid: str | None = None
         if trailer_tid:
@@ -1115,12 +1239,13 @@ def create_git_worktree(
 ) -> tuple[str, str]:
     """Provision a fast worktree preserving prior `task/<id>` commits and symlinking `node_modules` when safe."""
     wt_root = main_checkout_root(root) if _git_repo(root) else root
+    wt_dir = _worktrees_dir(root)
     spec = TaskSpec(id=task_id, title=task_id, owned_paths=tuple(owned_paths))
     info = runner_core.provision_worktree(
         wt_root,
         spec,
         base_ref="HEAD",
-        worktrees_dir=WORKTREES_DIR_NAME,
+        worktrees_dir=wt_dir,
         preserve_branch=True,
     )
     return info.relative_path, info.branch
@@ -2555,10 +2680,12 @@ GOVERNANCE_FILE_NAME = "governance.json"
 
 DEFAULT_GOVERNANCE: dict[str, Any] = {
     "protected_branch": "main",
+    "enforcement": "strict",
     "audit_since": None,
     "guarded_paths": [
         "src/**",
         "scripts/**",
+        ".harness/config.json",
         ".harness/governance.json",
         ".harness/capabilities.json",
         ".githooks/**",
@@ -2585,9 +2712,22 @@ INTAKE_HINT = (
 
 def load_governance(root: pathlib.Path) -> dict[str, Any]:
     gov = json.loads(json.dumps(DEFAULT_GOVERNANCE))
-    path = root / HARNESS_DIR_NAME / GOVERNANCE_FILE_NAME
-    if path.exists():
-        gov.update(load_json(path))
+    lay = resolve_layout(root)
+    if lay is not None:
+        cfg_gov = lay.config.get("governance")
+        if isinstance(cfg_gov, dict):
+            for key in ("protected_branch", "enforcement", "audit_since", "guarded_paths", "respect_existing_hooks"):
+                if key in cfg_gov and cfg_gov[key] is not None:
+                    gov[key] = cfg_gov[key]
+    gov_path = lay.governance_path if lay is not None else (root / HARNESS_DIR_NAME / GOVERNANCE_FILE_NAME)
+    if not gov_path.exists():
+        fallback = root / HARNESS_DIR_NAME / GOVERNANCE_FILE_NAME
+        if fallback.exists():
+            gov_path = fallback
+    if gov_path.exists():
+        gov.update(load_json(gov_path))
+    enf = str(gov.get("enforcement") or (lay.enforcement if lay is not None else "strict")).strip().lower()
+    gov["enforcement"] = enf if enf in layout_core.ENFORCEMENT_MODES else "strict"
     return gov
 
 
@@ -2698,7 +2838,9 @@ def cmd_add_task(args: argparse.Namespace) -> int:
             print("add-task aborted: nothing was written.", file=sys.stderr)
             return 1
 
-        plan_path = root / task["plan_doc"]
+        lay = resolve_layout(root)
+        hdir = _harness_home(root, lay)
+        plan_path = _resolve_plan_doc_path(root, task["plan_doc"], layout=lay)
         plan_text = plan_path.read_text(encoding="utf-8") if plan_path.exists() else ""
         stub_appended = not plan_section_regex(tid).search(plan_text)
         if args.dry_run:
@@ -2711,9 +2853,12 @@ def cmd_add_task(args: argparse.Namespace) -> int:
             else:
                 sep = "\n" if plan_text.endswith("\n") else "\n\n"
             atomic_write_text(plan_path, plan_text + sep + render_plan_stub(task))
-        if (root / HARNESS_DIR_NAME / TASKS_FILE_NAME).exists() and not _has_explicit_board_uri(root):
-            atomic_write_json(root / HARNESS_DIR_NAME / TASKS_FILE_NAME, new_doc)
-        if _board_active(root):
+        legacy_tasks_file = hdir / TASKS_FILE_NAME
+        if not legacy_tasks_file.exists():
+            legacy_tasks_file = root / HARNESS_DIR_NAME / TASKS_FILE_NAME
+        if legacy_tasks_file.exists() and not _has_explicit_board_uri(root):
+            atomic_write_json(legacy_tasks_file, new_doc)
+        if _board_active(root) or (lay is not None and not legacy_tasks_file.exists()):
             board_for(root).save_task(legacy_task_to_spec(task))
         state, synced_doc, _ = load_or_init_state(root, now=now)
         persist_state(root, state, synced_doc, now=now)
@@ -2746,13 +2891,20 @@ def latest_receipt_check(root: pathlib.Path, tid: str, ts: dict[str, Any], *, re
     return None
 
 
-def delete_merged_task_branch(root: pathlib.Path, branch: str) -> dict[str, Any]:
-    """Delete the merged local `task/<id>` branch and, if it was pushed, its remote twin.
+def delete_merged_task_branch(
+    root: pathlib.Path,
+    branch: str,
+    *,
+    local_only: bool = False,
+) -> dict[str, Any]:
+    """Delete the merged local `task/<id>` branch and, unless `local_only=True`, its remote twin.
 
     Never raises: remote failures are reported via the `warning` key only.
     """
     result: dict[str, Any] = {"local": False, "remote": False, "warning": None}
     result["local"] = run_git(root, "branch", "-d", branch).returncode == 0
+    if local_only:
+        return result
     remotes = run_git(root, "remote").stdout.split()
     if not remotes:
         return result
@@ -2777,6 +2929,10 @@ def delete_merged_task_branch(root: pathlib.Path, branch: str) -> dict[str, Any]
 def cmd_merge(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.root).resolve()
     now = utc_now(args.now)
+    lay = resolve_layout(root)
+    trailer_mode = lay.trailers if lay is not None else "commit"
+    is_stealth = bool(lay is not None and lay.is_stealth)
+    local_only = bool(lay is not None and lay.lease_sync == "local-only")
     gov = load_governance(root)
     into = args.into or gov.get("protected_branch", "main")
     with harness_lock(root):
@@ -2813,7 +2969,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
         if dirty:
             print(f"MERGE REJECTED: {root} has uncommitted tracked changes:\n" + "\n".join(dirty), file=sys.stderr)
             return 2
-        wt_rel = (ts.get("completed_worktree") or {}).get("worktree_path") or f"{WORKTREES_DIR_NAME}/{tid}"
+        default_wt = str(lay.worktrees_dir / tid) if lay is not None else f"{WORKTREES_DIR_NAME}/{tid}"
+        wt_rel = (ts.get("completed_worktree") or {}).get("worktree_path") or default_wt
         wt_dir = resolve_worktree_path(root, wt_rel)
         if wt_dir.exists():
             wt_dirty = [
@@ -2850,22 +3007,43 @@ def cmd_merge(args: argparse.Namespace) -> int:
             return 3
         ahead = run_git(root, "log", "--oneline", f"{into}..{branch}").stdout.splitlines()
         message = f"Merge {branch}: {task['title']}"
-        trailers = [f"Harness-Task: {tid}", f"Harness-Capability: {task.get('capability') or task.get('effort', '')}"]
+        capability_val = str(task.get("capability") or task.get("effort", ""))
+        trailer_map: dict[str, str] = {
+            "Harness-Task": tid,
+            "Harness-Capability": capability_val,
+        }
         if receipt.get("tree_sha"):
-            trailers.append(f"Harness-Verified-Tree: {receipt['tree_sha']}")
+            trailer_map["Harness-Verified-Tree"] = str(receipt["tree_sha"])
         if receipt.get("hmac"):
-            trailers.append(f"Harness-Receipt-HMAC: {receipt['hmac']}")
-        message += "\n\n" + "\n".join(trailers + list(args.trailer or []))
+            trailer_map["Harness-Receipt-HMAC"] = str(receipt["hmac"])
+
+        extra_trailers = list(args.trailer or [])
+        if trailer_mode == "commit":
+            trailers = [f"{k}: {v}" for k, v in trailer_map.items() if v]
+            message += "\n\n" + "\n".join(trailers + extra_trailers)
+        elif extra_trailers:
+            # external-ledger / git-notes: keep commit message clean of Harness-* trailers
+            message += "\n\n" + "\n".join(extra_trailers)
+
         if args.dry_run:
-            print(json.dumps({"dry_run": True, "task_id": tid, "branch": branch, "into": into, "commits": ahead, "message": message}, indent=2, ensure_ascii=False))
+            print(json.dumps({
+                "dry_run": True,
+                "task_id": tid,
+                "branch": branch,
+                "into": into,
+                "commits": ahead,
+                "message": message,
+                "trailer_mode": trailer_mode,
+            }, indent=2, ensure_ascii=False))
             return 0
 
-        # Prepare optional in-repo Markdown task file to fold `status: merged` into the single merge commit.
+        # Prepare optional tracked in-repo Markdown task file to fold `status: merged` into the single merge commit.
+        # In stealth profiles (`in-repo-untracked`, `external-home`), NEVER stage or commit board files into Git.
         board = board_for(root) if _board_active(root) else None
         md_board_file: pathlib.Path | None = None
         md_rel: str | None = None
         prior_md_bytes: bytes | None = None
-        if isinstance(board, MarkdownBoardProvider) and board.get_task(tid) is not None:
+        if not is_stealth and isinstance(board, MarkdownBoardProvider) and board.get_task(tid) is not None:
             candidate_path = board.task_path(tid).resolve()
             try:
                 md_rel = str(candidate_path.relative_to(root.resolve()))
@@ -2913,6 +3091,19 @@ def cmd_merge(args: argparse.Namespace) -> int:
             return 1
 
         merge_commit = run_git(root, "rev-parse", "HEAD").stdout.strip()
+        if trailer_mode == "external-ledger":
+            ledger_path = lay.external_ledger_path if lay is not None else (state_dir(root) / "ledger.jsonl")
+            sec.record_external_ledger(
+                ledger_path,
+                commit_sha=merge_commit,
+                task_id=tid,
+                tree_sha=str(receipt.get("tree_sha") or ""),
+                receipt_hmac=str(receipt.get("hmac") or ""),
+                capability=capability_val,
+            )
+        elif trailer_mode == "git-notes":
+            sec.write_git_note(root, merge_commit, trailer_map)
+
         if wt_dir.exists():
             cleanup_git_worktree(root, wt_rel)
         run_git(root, "worktree", "prune")
@@ -2923,7 +3114,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 with contextlib.suppress(Exception):
                     coord.mark_merged(tid, merge_commit)
         else:
-            deleted_branch = delete_merged_task_branch(root, branch)
+            deleted_branch = delete_merged_task_branch(root, branch, local_only=local_only)
             if deleted_branch["warning"]:
                 print(f"WARNING: {deleted_branch['warning']}", file=sys.stderr)
         ts["merged_at"] = iso_format(now)
@@ -2931,14 +3122,42 @@ def cmd_merge(args: argparse.Namespace) -> int:
         persist_state(root, state, tasks_doc, now=now)
         if not folded_board:
             sync_board_status(root, tid, "merged", merge_commit)
-        append_event(root, "TASK_MERGED", {"task_id": tid, "branch": branch, "into": into, "merge_commit": merge_commit, "commits": len(ahead)}, now=now)
-    print(json.dumps({"merged": True, "task_id": tid, "branch": branch, "into": into, "merge_commit": merge_commit, "commits": ahead, "branch_deleted": deleted_branch}, indent=2, ensure_ascii=False))
+        append_event(
+            root,
+            "TASK_MERGED",
+            {
+                "task_id": tid,
+                "branch": branch,
+                "into": into,
+                "merge_commit": merge_commit,
+                "commits": len(ahead),
+                "trailer_mode": trailer_mode,
+            },
+            now=now,
+        )
+    print(json.dumps({
+        "merged": True,
+        "task_id": tid,
+        "branch": branch,
+        "into": into,
+        "merge_commit": merge_commit,
+        "commits": ahead,
+        "branch_deleted": deleted_branch,
+        "trailer_mode": trailer_mode,
+    }, indent=2, ensure_ascii=False))
     return 0
 
 
 def collect_audit_findings(root: pathlib.Path) -> list[dict[str, Any]]:
+    lay = resolve_layout(root)
     gov = load_governance(root)
     protected = gov.get("protected_branch", "main")
+    trailer_mode = lay.trailers if lay is not None else "commit"
+    ledger_path = lay.external_ledger_path if lay is not None else (state_dir(root) / "ledger.jsonl")
+    enforcement = str(gov.get("enforcement") or (lay.enforcement if lay is not None else "strict")).strip().lower()
+    if enforcement not in layout_core.ENFORCEMENT_MODES:
+        enforcement = "strict"
+    default_severity = "warning" if enforcement == "advisory" else "error"
     findings: list[dict[str, Any]] = []
 
     tasks_doc, _ = load_tasks_and_routing(root)
@@ -2951,7 +3170,7 @@ def collect_audit_findings(root: pathlib.Path) -> list[dict[str, Any]]:
     git_merges = _git_merged_tasks(root, known_ids, protected_branch=protected) if git_ok else {}
     merged_on_protected: set[str] = set()
     if git_ok:
-        # Single-pass stateless audit (T46): one `git log --first-parent --name-only` over the protected branch.
+        # Single-pass stateless audit (T46) with v2 trailer_mode & enforcement support.
         audit_tasks: dict[str, dict[str, Any]] = {}
         for task in tasks_doc.get("tasks", []):
             tid = task["id"]
@@ -2976,9 +3195,23 @@ def collect_audit_findings(root: pathlib.Path) -> list[dict[str, Any]]:
             if merge_commit and status in {"done", "merged"}:
                 merged_on_protected.add(tid)
             audit_tasks[tid] = {"status": status, "merge_commit": merge_commit, "owned_paths": task.get("owned_paths", [])}
-        for f in sec.audit_history(root, gov, audit_tasks, require_trailers=bool(gov.get("require_trailers", False))):
-            findings.append({"type": f.code, "commit": (f.commit_sha or "")[:10], "task": f.task_id or "",
-                             "detail": f.message, **({"files": list(f.paths)[:20]} if f.paths else {})})
+        for f in sec.audit_history(
+            root,
+            gov,
+            audit_tasks,
+            require_trailers=bool(gov.get("require_trailers", False)),
+            trailer_mode=trailer_mode,
+            ledger_path=ledger_path,
+            enforcement=enforcement,
+        ):
+            findings.append({
+                "type": f.code,
+                "severity": f.severity,
+                "commit": (f.commit_sha or "")[:10],
+                "task": f.task_id or "",
+                "detail": f.message,
+                **({"files": list(f.paths)[:20]} if f.paths else {}),
+            })
 
     for task in tasks_doc.get("tasks", []):
         tid = task["id"]
@@ -2994,12 +3227,21 @@ def collect_audit_findings(root: pathlib.Path) -> list[dict[str, Any]]:
             if rpath.exists() or (tid not in merged_on_protected and not legacy_verified_on_board):
                 problem = latest_receipt_check(root, tid, ts)
                 if problem:
-                    findings.append({"type": "done_without_receipt", "task": tid, "detail": problem})
-        plan_path = root / task.get("plan_doc", "")
+                    findings.append({
+                        "type": "done_without_receipt",
+                        "severity": default_severity,
+                        "task": tid,
+                        "detail": problem,
+                    })
+        plan_path = _resolve_plan_doc_path(root, task.get("plan_doc", ""), layout=lay)
         text = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
         if not plan_section_regex(tid).search(text):
-            findings.append({"type": "missing_plan_section", "task": tid,
-                             "detail": f"{task.get('plan_doc')} lacks a 'Task `{tid}`' heading"})
+            findings.append({
+                "type": "missing_plan_section",
+                "severity": default_severity,
+                "task": tid,
+                "detail": f"{task.get('plan_doc')} lacks a 'Task `{tid}`' heading",
+            })
 
     if git_ok:
         main_root = main_checkout_root(root)
@@ -3015,20 +3257,48 @@ def collect_audit_findings(root: pathlib.Path) -> list[dict[str, Any]]:
             if is_guarded_path(raw, gov):
                 dirty.append(normalize_pattern(raw))
         if dirty:
-            findings.append({"type": "uncommitted_guarded_changes", "checkout": str(main_root),
-                             "detail": "guarded files changed in the main checkout outside any task worktree", "files": dirty[:50]})
+            findings.append({
+                "type": "uncommitted_guarded_changes",
+                "severity": default_severity,
+                "checkout": str(main_root),
+                "detail": "guarded files changed in the main checkout outside any task worktree",
+                "files": dirty[:50],
+            })
     return findings
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.root).resolve()
+    gov = load_governance(root)
+    enforcement = str(gov.get("enforcement") or "strict").strip().lower()
+    if enforcement not in layout_core.ENFORCEMENT_MODES:
+        enforcement = "strict"
     findings = collect_audit_findings(root)
+    if findings and enforcement == "advisory":
+        with contextlib.suppress(Exception):
+            append_event(
+                main_checkout_root(root) if _git_repo(root) else root,
+                "AUDIT_ADVISORY",
+                {"enforcement": "advisory", "findings_count": len(findings), "types": sorted({f["type"] for f in findings})},
+            )
     if args.json:
-        print(json.dumps({"clean": not findings, "findings_count": len(findings), "findings": findings}, indent=2, ensure_ascii=False))
+        print(json.dumps({
+            "clean": not findings,
+            "enforcement": enforcement,
+            "findings_count": len(findings),
+            "findings": findings,
+        }, indent=2, ensure_ascii=False))
     elif not findings:
         print("Harness audit clean: all guarded work on the protected branch is mapped to harness tasks.")
+    elif enforcement == "advisory":
+        print(f"Harness audit (advisory): {len(findings)} warning(s) (non-blocking):")
+        for f in findings:
+            ref = f.get("commit") or f.get("task") or f.get("checkout", "")
+            extra = f" [{f['subject']}]" if f.get("subject") else ""
+            files = f" files={f['files']}" if f.get("files") else ""
+            print(f"  - [warning] {f['type']}: {ref}{extra} — {f['detail']}{files}")
     else:
-        print(f"Harness audit: {len(findings)} finding(s) (unmapped work):")
+        print(f"Harness audit ({enforcement}): {len(findings)} finding(s) (unmapped work):")
         for f in findings:
             ref = f.get("commit") or f.get("task") or f.get("checkout", "")
             extra = f" [{f['subject']}]" if f.get("subject") else ""
@@ -3036,7 +3306,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
             print(f"  - {f['type']}: {ref}{extra} — {f['detail']}{files}")
         print("Fix: register the work retroactively (add-task + claim --no-worktree + verify + complete) "
               "and add a governance.json exemption pointing at that task, or revert it.")
-    return 0 if not findings else 1
+    if not findings or enforcement == "advisory":
+        return 0
+    return 1
 
 
 def cmd_guard_commit(args: argparse.Namespace) -> int:
@@ -3047,6 +3319,9 @@ def cmd_guard_commit(args: argparse.Namespace) -> int:
     checkout = pathlib.Path(top.stdout.strip())
     gov = load_governance(pathlib.Path(args.root).resolve())
     protected = gov.get("protected_branch", "main")
+    enforcement = str(gov.get("enforcement") or "strict").strip().lower()
+    if enforcement not in layout_core.ENFORCEMENT_MODES:
+        enforcement = "strict"
     branch = run_git(checkout, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if branch != protected:
         return 0
@@ -3058,6 +3333,19 @@ def cmd_guard_commit(args: argparse.Namespace) -> int:
     offending = [f for f in staged if is_guarded_path(f, gov)]
     if not offending:
         return 0
+    if enforcement == "advisory":
+        with contextlib.suppress(Exception):
+            append_event(
+                main_checkout_root(checkout),
+                "DIRECT_COMMIT_ADVISORY",
+                {"branch": branch, "files": offending, "enforcement": "advisory"},
+            )
+        print(
+            f"[harness guard-commit] ADVISORY WARNING: direct commit on protected branch '{protected}' "
+            f"stages guarded paths: {offending} (enforcement=advisory; commit allowed).",
+            file=sys.stderr,
+        )
+        return 0
     if os.environ.get("HARNESS_ALLOW_DIRECT_COMMIT") == "1":
         with contextlib.suppress(Exception):
             append_event(main_checkout_root(checkout), "DIRECT_COMMIT_BYPASS", {"branch": branch, "files": offending})
@@ -3068,7 +3356,11 @@ def cmd_guard_commit(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 0
-    print(f"[harness guard-commit] BLOCKED: direct commit on protected branch '{protected}' stages guarded paths:", file=sys.stderr)
+    print(
+        f"[harness guard-commit] BLOCKED (enforcement={enforcement}): direct commit on protected branch "
+        f"'{protected}' stages guarded paths:",
+        file=sys.stderr,
+    )
     for f in offending:
         print(f"  - {f}", file=sys.stderr)
     print(
@@ -3085,8 +3377,26 @@ def cmd_guard_commit(args: argparse.Namespace) -> int:
 
 
 def cmd_install_hooks(args: argparse.Namespace) -> int:
+    from agent_harness.bootstrap import install_git_pre_commit_hook
+
     root = pathlib.Path(args.root).resolve()
     target = main_checkout_root(root)
+    lay = resolve_layout(root)
+    if lay is not None and lay.is_stealth:
+        common = layout_core.git_common_dir_for(target)
+        if common is None:
+            print(f"install-hooks failed: {target} is not a Git repository", file=sys.stderr)
+            return 1
+        res = install_git_pre_commit_hook(common, CLI_CMD, respect_existing_hooks=True)
+        print(json.dumps({
+            "hooks_path": str(common / "hooks"),
+            "changed": True,
+            "pre_commit_present": True,
+            "strategy": res["strategy"],
+            "chained": res["chained"],
+            "repo": str(target),
+        }, indent=2))
+        return 0
     hook = target / ".githooks" / "pre-commit"
     current = run_git(target, "config", "--get", "core.hooksPath").stdout.strip()
     changed = current != ".githooks"
@@ -3308,8 +3618,12 @@ def _coordinator(
 ) -> Any:
     resolved_uri = uri or resolve_provider_uris(root=_config_root(root))[1]
     main_root = main_checkout_root(root)
+    lay = resolve_layout(root)
     coord = load_lease_coordinator(resolved_uri, root=main_root)
     if isinstance(coord, GitBranchLeaseCoordinator):
+        if lay is not None and lay.lease_sync == "local-only":
+            coord.lease_sync = "local-only"
+            coord.offline = True
         if offline:
             coord.offline = True
         if "main=" not in resolved_uri:
@@ -3596,7 +3910,8 @@ def cmd_run_task(args: argparse.Namespace) -> int:
         print(f"Unknown task: {args.task_id}", file=sys.stderr)
         return 1
     attempts, max_attempts = _runner_attempts(root)
-    coord = StateMirroredCoordinator(_coordinator(root, args.offline), main_checkout_root(root))
+    wt_dir = _worktrees_dir(root)
+    coord = StateMirroredCoordinator(_coordinator(root, args.offline), main_checkout_root(root), worktrees_dir=wt_dir)
     board = board_for(root) if _board_active(root) else None
     try:
         result = runner.run_task(specs[args.task_id], coord, main_checkout_root(root),
@@ -3618,7 +3933,8 @@ def cmd_run_wave(args: argparse.Namespace) -> int:
         print("run-wave requires a TaskBoardProvider (e.g. docs/tasks/; run migrate-tasks first).", file=sys.stderr)
         return 1
     attempts, max_attempts = _runner_attempts(root)
-    coord = StateMirroredCoordinator(_coordinator(root, args.offline), main_checkout_root(root))
+    wt_dir = _worktrees_dir(root)
+    coord = StateMirroredCoordinator(_coordinator(root, args.offline), main_checkout_root(root), worktrees_dir=wt_dir)
     results = runner.run_wave(board_for(root), coord, main_checkout_root(root),
                               runner_cmd=args.runner_cmd, runtime=args.runtime, profile_name=args.profile,
                               max_tasks=args.max, attempt_lookup=attempts, max_attempts_lookup=max_attempts,
@@ -3647,11 +3963,143 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
             with_ci=not args.no_ci,
             commit=args.commit,
             baseline_tag=args.baseline_tag,
+            profile=args.profile,
+            target_dir=args.target_dir,
+            docs_dir=args.docs_dir,
+            enforcement=args.enforcement,
+            respect_existing_hooks=args.respect_existing_hooks,
         )
     except (ValueError, RuntimeError) as exc:
         print(f"bootstrap error: {exc}", file=sys.stderr)
         return 2
+    _STATE_DIR_CACHE.clear()
     print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    report = inspect_core.inspect_repository(root)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(inspect_core.render_inspection_text(report))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    report = doctor_core.run_doctor(root)
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(doctor_core.render_doctor_text(report))
+    return 0 if report.ok else 1
+
+
+def cmd_storage_status(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    canon = layout_core.canonical_repo_root(root)
+    resolver = layout_core.ProjectResolver()
+    lay = resolver.resolve(root)
+    if lay is None:
+        payload = {"configured": False, "repo_root": str(canon), "layout": None}
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"No agent-harness storage configuration found for {canon}.")
+        return 0
+
+    registered = any(str(p.get("repo_root", "")) == str(lay.repo_root) for p in resolver.list_projects())
+    has_git = layout_core.git_common_dir_for(lay.repo_root) is not None
+    status_lines: list[str] = []
+    managed_excludes: list[str] = []
+    if has_git:
+        st = run_git(lay.repo_root, "status", "--porcelain")
+        if st.returncode == 0:
+            status_lines = [ln for ln in st.stdout.splitlines() if ln.strip()]
+        with contextlib.suppress(Exception):
+            managed_excludes = layout_core.read_managed_git_excludes(lay.repo_root)
+
+    payload = {
+        "configured": True,
+        **lay.to_dict(),
+        "registered_in_xdg": registered,
+        "git_status_clean": len(status_lines) == 0,
+        "git_status_entries": status_lines,
+        "managed_excludes": managed_excludes,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        lines = [
+            f"Agent Harness Storage Status ({lay.project_name})",
+            f"  Profile:          {lay.profile}{' (stealth)' if lay.is_stealth else ''}",
+            f"  Repo root:        {lay.repo_root}",
+            f"  Harness home:     {lay.harness_home}",
+            f"  Config path:      {lay.config_path}",
+            f"  Docs dir:         {lay.docs_dir}",
+            f"  Tasks dir:        {lay.tasks_dir}",
+            f"  Worktrees dir:    {lay.worktrees_dir}",
+            f"  State dir:        {lay.state_dir}",
+            f"  Trailers mode:    {lay.trailers}",
+            f"  Lease sync:       {lay.lease_sync}",
+            f"  Enforcement:      {lay.enforcement}",
+            f"  XDG registered:   {'yes' if registered else 'no'}",
+            f"  Git status clean: {'yes' if not status_lines else f'no ({len(status_lines)} entries)'}",
+        ]
+        if managed_excludes:
+            lines.append(f"  Managed excludes: {', '.join(managed_excludes)}")
+        print("\n".join(lines))
+    return 0
+
+
+def cmd_storage_migrate(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    try:
+        result = layout_core.migrate_storage(
+            root,
+            args.to,
+            target_dir=args.target,
+            docs_dir=args.docs_dir,
+            include_docs=args.include_docs,
+            dry_run=args.dry_run,
+        )
+    except (ValueError, HarnessError) as exc:
+        print(f"storage migrate error: {exc}", file=sys.stderr)
+        return 1
+    if not args.dry_run:
+        _STATE_DIR_CACHE.clear()
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_storage(args: argparse.Namespace) -> int:
+    if args.storage_command == "status":
+        return cmd_storage_status(args)
+    if args.storage_command == "migrate":
+        return cmd_storage_migrate(args)
+    print(f"Unknown storage subcommand: {args.storage_command}", file=sys.stderr)
+    return 1
+
+
+def cmd_install_runtime_hooks(args: argparse.Namespace) -> int:
+    from agent_harness.bootstrap import install_runtime_hooks
+
+    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path.cwd().resolve()
+    try:
+        result = install_runtime_hooks(
+            global_install=args.global_install,
+            root=root,
+            runtimes=args.runtimes,
+            claude_dir=args.claude_dir,
+            antigravity_dir=args.antigravity_dir,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        print(f"install-runtime-hooks error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -3699,11 +4147,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--cli-cmd", default=None, help=f"CLI command written into templates (default: {CLI_CMD})")
     p_boot.add_argument("--github-repo", default=None, help="Optional OWNER/REPO hosting agent-harness for Reusable Workflow CI")
     p_boot.add_argument("--harness-ref", default="v1", help="Git ref/tag used by generated CI workflow (default: v1)")
+    p_boot.add_argument("--profile", choices=list(layout_core.STORAGE_PROFILES), default="in-repo-tracked",
+                        help="Storage profile (default: in-repo-tracked)")
+    p_boot.add_argument("--target-dir", default=None, help="External target directory (for external-home or external-docs)")
+    p_boot.add_argument("--docs-dir", default=None, help="Custom documentation directory")
+    p_boot.add_argument("--enforcement", choices=list(layout_core.ENFORCEMENT_MODES), default="strict",
+                        help="Governance enforcement mode: advisory, scoped, strict (default: strict)")
+    p_boot.add_argument("--respect-existing-hooks", dest="respect_existing_hooks", action="store_true", default=True,
+                        help="Chain/preserve existing Git hooks instead of overwriting core.hooksPath (default)")
+    p_boot.add_argument("--overwrite-hooks", dest="respect_existing_hooks", action="store_false",
+                        help="Overwrite existing Git hooks and set core.hooksPath=.githooks")
     p_boot.add_argument("--force", action="store_true", help="Overwrite existing scaffolded files")
-    p_boot.add_argument("--no-hooks", action="store_true", help="Do not configure git core.hooksPath")
+    p_boot.add_argument("--no-hooks", action="store_true", help="Do not configure git hooks")
     p_boot.add_argument("--no-ci", action="store_true", help="Do not generate .github/workflows/harness-governance.yml")
     p_boot.add_argument("--commit", action="store_true", help="Commit scaffolded files and tag harness-baseline as audit_since")
     p_boot.add_argument("--baseline-tag", default="harness-baseline", help="Git tag name used with --commit (default: harness-baseline)")
+
+    p_inspect = sub.add_parser("inspect", help="Read-only repository inspection (stacks, CI, hooks, agent docs, recommendations)")
+    p_inspect.add_argument("--json", action="store_true", help="Output structured JSON report")
+
+    p_doctor = sub.add_parser("doctor", help="Run live environment diagnostics (runtime, storage/stealth leaks, hooks, worktrees)")
+    p_doctor.add_argument("--json", action="store_true", help="Output structured JSON report")
+
+    p_storage = sub.add_parser("storage", help="Inspect or migrate project storage profile")
+    storage_sub = p_storage.add_subparsers(dest="storage_command", required=True)
+    p_st_status = storage_sub.add_parser("status", help="Show active storage layout, profile, trailers, and footprint status")
+    p_st_status.add_argument("--json", action="store_true", help="Output structured JSON status")
+    p_st_migrate = storage_sub.add_parser("migrate", help="Atomically migrate project between storage profiles")
+    p_st_migrate.add_argument("--to", required=True, choices=list(layout_core.STORAGE_PROFILES), help="Target storage profile")
+    p_st_migrate.add_argument("--target", default=None, help="Target external directory (for external-home or external-docs)")
+    p_st_migrate.add_argument("--docs-dir", default=None, help="Target docs directory")
+    p_st_migrate.add_argument("--include-docs", dest="include_docs", action="store_true", default=True,
+                              help="Include docs directory in migration (default)")
+    p_st_migrate.add_argument("--no-include-docs", dest="include_docs", action="store_false",
+                              help="Exclude docs directory from migration")
+    p_st_migrate.add_argument("--dry-run", action="store_true", help="Preview migration plan without modifying disk")
+
+    p_rh = sub.add_parser("install-runtime-hooks", help="Idempotently install Claude Code and Antigravity SessionStart hooks")
+    p_rh.add_argument("--global", dest="global_install", action="store_true",
+                      help="Install into user-level global runtime configs (~/.claude/settings.json, ~/.gemini/antigravity/hooks.json)")
+    p_rh.add_argument("--runtimes", default="all", help="Target runtimes: all, claude, antigravity (comma-separated)")
+    p_rh.add_argument("--claude-dir", default=None, help="Override Claude config directory containing settings.json")
+    p_rh.add_argument("--antigravity-dir", default=None, help="Override Antigravity config directory containing hooks.json")
+    p_rh.add_argument("--dry-run", action="store_true", help="Preview hook changes without writing files")
 
     p_hook = sub.add_parser("hook", help="Run a built-in runtime hook adapter")
     p_hook.add_argument("hook_name", choices=["session-start", "claude-session-start", "claude-subagent-stop"])
@@ -3855,6 +4341,10 @@ def main(argv: list[str] | None = None) -> int:
         os.environ[ENV_COORDINATOR_URI] = args.coordinator
     dispatch = {
         "bootstrap": cmd_bootstrap,
+        "inspect": cmd_inspect,
+        "doctor": cmd_doctor,
+        "storage": cmd_storage,
+        "install-runtime-hooks": cmd_install_runtime_hooks,
         "hook": cmd_hook,
         "protocol": cmd_protocol,
         "state-dir": cmd_state_dir,

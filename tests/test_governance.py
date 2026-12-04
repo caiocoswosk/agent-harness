@@ -536,5 +536,185 @@ class TestT58VerifyCwdLockReceiptBindingSingleCommitMergeAndFreshClone(Governanc
             shutil.rmtree(clone_dir, ignore_errors=True)
 
 
+class TestV2EnforcementAndTrailers(GovernanceTestBase):
+    """V2-03: enforcement modes (advisory/scoped/strict), external-ledger, git-notes, and local-only leases."""
+
+    def _run_task_to_merge(self, *, extra_env: dict[str, str] | None = None) -> tuple[str, dict]:
+        tid = self.add_basic_task()["id"]
+        claim = self.cli("claim", tid, "--agent", "w1", env=extra_env)
+        self.assertEqual(claim.returncode, 0, msg=claim.stderr)
+        wt_rel = json.loads(claim.stdout)["lease"]["worktree_path"]
+        wt = pathlib.Path(wt_rel) if pathlib.Path(wt_rel).is_absolute() else (self.tmp / wt_rel)
+        (wt / "src/widget").mkdir(parents=True, exist_ok=True)
+        (wt / "src/widget/w.txt").write_text("w\n", encoding="utf-8")
+        git(wt, "add", "src/widget/w.txt")
+        self.assertEqual(git(wt, "commit", "-q", "-m", "feat: widget").returncode, 0)
+        ver = self.cli("verify", tid, "--agent", "w1", env=extra_env)
+        self.assertEqual(ver.returncode, 0, msg=ver.stderr + ver.stdout)
+        comp = self.cli("complete", tid, "--agent", "w1", "--summary", "widget", env=extra_env)
+        self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+        mg = self.cli("merge", tid, env=extra_env)
+        self.assertEqual(mg.returncode, 0, msg=mg.stderr)
+        return tid, json.loads(mg.stdout)
+
+    def test_advisory_and_scoped_enforcement_in_guard_commit_and_audit(self) -> None:
+        gov_path = self.tmp / ".harness" / "governance.json"
+        gov = json.loads(gov_path.read_text(encoding="utf-8"))
+        gov["enforcement"] = "advisory"
+        gov_path.write_text(json.dumps(gov, indent=2) + "\n", encoding="utf-8")
+
+        # Advisory mode: guard-commit warns, logs DIRECT_COMMIT_ADVISORY, and exits 0
+        (self.tmp / "src").mkdir(exist_ok=True)
+        (self.tmp / "src" / "advisory.py").write_text("x = 1\n", encoding="utf-8")
+        git(self.tmp, "add", "src/advisory.py")
+        guard_adv = self.cli("guard-commit", "--cwd", str(self.tmp))
+        self.assertEqual(guard_adv.returncode, 0, msg=guard_adv.stderr)
+        self.assertIn("ADVISORY", guard_adv.stderr)
+        events_text = (state_dir_of(self.tmp) / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("DIRECT_COMMIT_ADVISORY", events_text)
+
+        # Commit direct change -> advisory audit warns with severity=warning and exits 0
+        self.assertEqual(git(self.tmp, "commit", "-q", "-m", "direct advisory commit").returncode, 0)
+        aud_adv = self.cli("audit", "--json")
+        self.assertEqual(aud_adv.returncode, 0, msg=aud_adv.stdout + aud_adv.stderr)
+        adv_data = json.loads(aud_adv.stdout)
+        self.assertFalse(adv_data["clean"])
+        self.assertEqual(adv_data["enforcement"], "advisory")
+        self.assertTrue(all(f.get("severity") == "warning" for f in adv_data["findings"]))
+
+        # Scoped mode: only configured guarded_paths block
+        gov["enforcement"] = "scoped"
+        gov["guarded_paths"] = ["src/v2/**"]
+        gov["audit_since"] = git(self.tmp, "rev-parse", "HEAD").stdout.strip()
+        gov_path.write_text(json.dumps(gov, indent=2) + "\n", encoding="utf-8")
+
+        (self.tmp / "src" / "legacy").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "src" / "legacy" / "old.py").write_text("old = True\n", encoding="utf-8")
+        git(self.tmp, "add", "src/legacy/old.py")
+        self.assertEqual(self.cli("guard-commit", "--cwd", str(self.tmp)).returncode, 0)
+        self.assertEqual(git(self.tmp, "commit", "-q", "-m", "legacy change").returncode, 0)
+        self.assertEqual(self.cli("audit", "--json").returncode, 0)
+
+        (self.tmp / "src" / "v2").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "src" / "v2" / "new.py").write_text("new = True\n", encoding="utf-8")
+        git(self.tmp, "add", "src/v2/new.py")
+        blocked = self.cli("guard-commit", "--cwd", str(self.tmp))
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("BLOCKED", blocked.stderr)
+        self.assertIn("enforcement=scoped", blocked.stderr)
+
+    def test_external_ledger_merge_and_audit_clean_commit_message(self) -> None:
+        cfg = {
+            "schema_version": 2,
+            "project_name": "gov-test",
+            "storage": {
+                "profile": "in-repo-tracked",
+                "harness_home": ".harness",
+                "docs_dir": "docs",
+                "tasks_dir": "docs/tasks",
+                "worktrees_dir": ".worktrees",
+                "trailers": "external-ledger",
+                "lease_sync": "local-only",
+            },
+            "governance": {
+                "protected_branch": "main",
+                "enforcement": "strict",
+                "guarded_paths": ["src/**"],
+            },
+        }
+        (self.tmp / ".harness" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        gov_path = self.tmp / ".harness" / "governance.json"
+        gov = json.loads(gov_path.read_text(encoding="utf-8"))
+        gov["require_trailers"] = True
+        gov_path.write_text(json.dumps(gov, indent=2) + "\n", encoding="utf-8")
+        git(self.tmp, "add", ".harness/config.json", ".harness/governance.json")
+        self.assertEqual(git(self.tmp, "commit", "-q", "-m", "chore: enable external-ledger").returncode, 0)
+
+        tid, mg = self._run_task_to_merge()
+        self.assertEqual(mg["trailer_mode"], "external-ledger")
+        msg = git(self.tmp, "log", "-1", "--format=%B").stdout
+        self.assertNotIn("Harness-Task:", msg)
+        self.assertNotIn("Harness-Receipt-HMAC:", msg)
+
+        ledger = state_dir_of(self.tmp) / "ledger.jsonl"
+        self.assertTrue(ledger.is_file())
+        entries = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertTrue(any(e["commit_sha"] == mg["merge_commit"] and e["task_id"] == tid for e in entries))
+
+        aud = self.cli("audit", "--json")
+        self.assertEqual(aud.returncode, 0, msg=aud.stdout + aud.stderr)
+        self.assertTrue(json.loads(aud.stdout)["clean"])
+
+    def test_git_notes_merge_and_audit_clean_commit_message(self) -> None:
+        cfg = {
+            "schema_version": 2,
+            "project_name": "gov-test",
+            "storage": {
+                "profile": "in-repo-tracked",
+                "harness_home": ".harness",
+                "docs_dir": "docs",
+                "tasks_dir": "docs/tasks",
+                "worktrees_dir": ".worktrees",
+                "trailers": "git-notes",
+                "lease_sync": "local-only",
+            },
+            "governance": {
+                "protected_branch": "main",
+                "enforcement": "strict",
+                "guarded_paths": ["src/**"],
+            },
+        }
+        (self.tmp / ".harness" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        gov_path = self.tmp / ".harness" / "governance.json"
+        gov = json.loads(gov_path.read_text(encoding="utf-8"))
+        gov["require_trailers"] = True
+        gov_path.write_text(json.dumps(gov, indent=2) + "\n", encoding="utf-8")
+        git(self.tmp, "add", ".harness/config.json", ".harness/governance.json")
+        self.assertEqual(git(self.tmp, "commit", "-q", "-m", "chore: enable git-notes").returncode, 0)
+
+        tid, mg = self._run_task_to_merge()
+        self.assertEqual(mg["trailer_mode"], "git-notes")
+        msg = git(self.tmp, "log", "-1", "--format=%B").stdout
+        self.assertNotIn("Harness-Task:", msg)
+
+        note = git(self.tmp, "notes", "--ref=refs/notes/agent-harness", "show", mg["merge_commit"])
+        self.assertEqual(note.returncode, 0, msg=note.stderr)
+        self.assertIn(f"Harness-Task: {tid}", note.stdout)
+
+        aud = self.cli("audit", "--json")
+        self.assertEqual(aud.returncode, 0, msg=aud.stdout + aud.stderr)
+        self.assertTrue(json.loads(aud.stdout)["clean"])
+
+    def test_local_only_lease_sync_never_pushes_task_refs_to_remote(self) -> None:
+        bare = pathlib.Path(tempfile.mkdtemp(prefix="agent-harness-bare-"))
+        try:
+            self.assertEqual(git(bare, "init", "-q", "--bare").returncode, 0)
+            self.assertEqual(git(self.tmp, "remote", "add", "origin", str(bare)).returncode, 0)
+            self.assertEqual(git(self.tmp, "push", "-q", "origin", "main").returncode, 0)
+
+            cfg = {
+                "schema_version": 2,
+                "project_name": "gov-test",
+                "storage": {
+                    "profile": "in-repo-tracked",
+                    "harness_home": ".harness",
+                    "docs_dir": "docs",
+                    "tasks_dir": "docs/tasks",
+                    "worktrees_dir": ".worktrees",
+                    "trailers": "external-ledger",
+                    "lease_sync": "local-only",
+                },
+            }
+            (self.tmp / ".harness" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            git(self.tmp, "add", ".harness/config.json")
+            self.assertEqual(git(self.tmp, "commit", "-q", "-m", "chore: local-only").returncode, 0)
+
+            self._run_task_to_merge()
+            remote_refs = git(bare, "for-each-ref", "--format=%(refname)", "refs/heads/task/").stdout.strip()
+            self.assertEqual(remote_refs, "")
+        finally:
+            shutil.rmtree(bare, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
