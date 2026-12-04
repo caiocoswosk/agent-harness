@@ -8,15 +8,15 @@ import pathlib
 import subprocess
 import sys
 
-from agent_harness.hooks._audit_summary import audit_lines, find_workspace_root
+from agent_harness.hooks._audit_summary import (
+    audit_lines,
+    find_workspace_layout,
+    read_hook_stdin_payload,
+)
 
 
 def main(root_override: pathlib.Path | None = None) -> int:
-    raw = "" if sys.stdin.isatty() else sys.stdin.read().strip()
-    try:
-        payload = json.loads(raw) if raw else {}
-    except Exception:
-        payload = {}
+    payload = read_hook_stdin_payload()
 
     candidates: list[pathlib.Path] = []
     if root_override is not None:
@@ -26,10 +26,11 @@ def main(root_override: pathlib.Path | None = None) -> int:
     for wp in payload.get("workspacePaths") or []:
         candidates.append(pathlib.Path(wp))
 
-    root = find_workspace_root(candidates)
-    if root is None:
+    layout = find_workspace_layout(candidates)
+    if layout is None:
         print(json.dumps({}))
         return 0
+    root = layout.repo_root
     try:
         res = subprocess.run(
             [sys.executable, "-m", "agent_harness", "--root", str(root), "session-brief", "--runtime", "antigravity"],
@@ -39,7 +40,7 @@ def main(root_override: pathlib.Path | None = None) -> int:
         )
         msg = " ".join(res.stdout.split()) or "[Agent Harness] no snapshot available."
         msg += " Principal agent MUST act strictly as orchestrator."
-        msg = " ".join([msg, *audit_lines(root)])
+        msg = " ".join([msg, *audit_lines(root, layout=layout)])
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}))
     except Exception:
         print(json.dumps({}))

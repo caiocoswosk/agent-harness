@@ -10,14 +10,23 @@ import pathlib
 import subprocess
 import sys
 
-from agent_harness.hooks._audit_summary import CLI_CMD, find_workspace_root
+from agent_harness.hooks._audit_summary import (
+    CLI_CMD,
+    find_workspace_layout,
+    read_hook_stdin_payload,
+)
 
 
 def resolve_state_path(root: pathlib.Path) -> pathlib.Path:
-    """Mirror cli.state_dir(): $HARNESS_STATE_DIR -> <git-common-dir>/harness -> legacy <root>/.harness."""
+    """Mirror cli.state_dir(): $HARNESS_STATE_DIR -> ProjectLayout state_dir -> <git-common-dir>/harness -> legacy."""
     override = os.environ.get("HARNESS_STATE_DIR", "").strip()
     if override:
         return pathlib.Path(override).expanduser() / "state.json"
+    layout = find_workspace_layout([root])
+    if layout is not None:
+        candidate = layout.state_dir / "state.json"
+        if candidate.exists():
+            return candidate
     try:
         res = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(root), capture_output=True, text=True)
         if res.returncode == 0 and res.stdout.strip():
@@ -32,10 +41,16 @@ def resolve_state_path(root: pathlib.Path) -> pathlib.Path:
 
 
 def main(root_override: pathlib.Path | None = None) -> int:
-    candidates = [root_override] if root_override is not None else []
-    root = find_workspace_root(candidates)
-    if root is None:
+    payload = read_hook_stdin_payload()
+    candidates: list[pathlib.Path] = []
+    if root_override is not None:
+        candidates.append(root_override)
+    if payload.get("cwd"):
+        candidates.append(pathlib.Path(payload["cwd"]))
+    layout = find_workspace_layout(candidates)
+    if layout is None:
         return 0
+    root = layout.repo_root
     state_path = resolve_state_path(root)
     if not state_path.exists():
         return 0
