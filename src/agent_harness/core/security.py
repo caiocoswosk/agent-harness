@@ -44,8 +44,11 @@ SECRET_BYTES = 32
 MIN_EXEMPTION_PREFIX = 7
 PRIVILEGED_ACTIONS = frozenset({"merge", "unblock", "fail_force"})
 DEFAULT_IGNORED_PATTERNS: tuple[str, ...] = (".worktrees/**",)
+DEFAULT_NOTES_REF = "refs/notes/agent-harness"
+TRAILER_MODES: tuple[str, ...] = ("commit", "git-notes", "external-ledger")
+ENFORCEMENT_MODES: tuple[str, ...] = ("advisory", "scoped", "strict")
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
-_MERGE_SUBJECT_RE = re.compile(r"^Merge (?:branch ')?task/(t\d+)\b", re.IGNORECASE)
+_MERGE_SUBJECT_RE = re.compile(r"^Merge (?:branch ')?task/([a-z0-9][a-z0-9._-]*)\b", re.IGNORECASE)
 _REC_SEP = "\x1e"
 _FIELD_SEP = "\x1f"
 
@@ -515,6 +518,101 @@ def append_event(events_path: pathlib.Path | str, event: Mapping[str, Any]) -> N
         fh.write(line)
 
 
+# ---------------------------------------------------------------------------
+# External Ledger & Git Notes (Stealth / Untracked Audit Proofs)
+# ---------------------------------------------------------------------------
+
+
+def record_external_ledger(
+    ledger_path: pathlib.Path | str,
+    *,
+    commit_sha: str,
+    task_id: str,
+    tree_sha: str = "",
+    receipt_hmac: str = "",
+    capability: str = "",
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append a commit -> task verification record to an external JSONL ledger."""
+    entry: dict[str, Any] = {
+        "at": _utcnow_iso(),
+        "commit_sha": str(commit_sha).strip(),
+        "task_id": str(task_id).strip(),
+        "tree_sha": str(tree_sha).strip(),
+        "receipt_hmac": str(receipt_hmac).strip(),
+        "capability": str(capability).strip(),
+    }
+    if extra:
+        entry["extra"] = dict(extra)
+    append_event(ledger_path, entry)
+    return entry
+
+
+def load_external_ledger(ledger_path: pathlib.Path | str) -> list[dict[str, Any]]:
+    """Load all JSONL entries from an external ledger (empty list if missing)."""
+    path = pathlib.Path(ledger_path)
+    if not path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            item = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return entries
+
+
+def ledger_by_commit(ledger_path: pathlib.Path | str) -> dict[str, dict[str, Any]]:
+    """Index external ledger records by lowercase commit SHA (latest entry wins)."""
+    mapping: dict[str, dict[str, Any]] = {}
+    for entry in load_external_ledger(ledger_path):
+        sha = str(entry.get("commit_sha", "")).strip().lower()
+        if sha:
+            mapping[sha] = entry
+    return mapping
+
+
+def write_git_note(
+    repo: pathlib.Path | str,
+    commit_sha: str,
+    trailers: Mapping[str, str],
+    *,
+    ref: str = DEFAULT_NOTES_REF,
+    git: GitRunner = run_git,
+) -> None:
+    """Attach trailer key-value lines as a Git note under `ref` (default `refs/notes/agent-harness`)."""
+    lines = [f"{k}: {v}" for k, v in trailers.items() if k and v is not None and str(v) != ""]
+    body = "\n".join(lines) + ("\n" if lines else "")
+    _git_ok(git, repo, "notes", f"--ref={ref}", "add", "-f", "-m", body, commit_sha)
+
+
+def read_git_note(
+    repo: pathlib.Path | str,
+    commit_sha: str,
+    *,
+    ref: str = DEFAULT_NOTES_REF,
+    git: GitRunner = run_git,
+) -> dict[str, str]:
+    """Read and parse `Key: value` lines from a Git note on `commit_sha` (empty dict if absent)."""
+    res = git(repo, "notes", f"--ref={ref}", "show", commit_sha)
+    if res.returncode != 0:
+        return {}
+    out: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip()
+        if key and " " not in key:
+            out[key] = val.strip()
+    return out
+
+
 def guard_direct_commit(
     staged: Sequence[str],
     gov: Mapping[str, Any],
@@ -523,12 +621,22 @@ def guard_direct_commit(
     events_path: pathlib.Path | str | None = None,
     branch: str = "",
     actor: str = "",
+    enforcement: str = "strict",
 ) -> tuple[bool, list[str]]:
     """Return `(allowed, offending)`. Bypass via HARNESS_ALLOW_DIRECT_COMMIT=1 is always recorded."""
+    if enforcement not in ENFORCEMENT_MODES:
+        raise ValueError(f"Unsupported enforcement mode: {enforcement!r}")
     env = os.environ if env is None else env
     offending = sorted({normalize_pattern(f) for f in staged if is_guarded_path(f, gov)})
     if not offending:
         return True, []
+    if enforcement == "advisory":
+        if events_path is not None:
+            append_event(events_path, {
+                "event": "direct_commit_advisory", "at": _utcnow_iso(), "branch": branch,
+                "actor": actor or env.get("USER", ""), "files": offending,
+            })
+        return True, offending
     if env.get("HARNESS_ALLOW_DIRECT_COMMIT") == "1":
         if events_path is None:
             raise SecurityViolation("BYPASS_UNAUDITED", "direct-commit bypass requires an events sink")
@@ -584,13 +692,23 @@ def audit_history(
     *,
     since: str | None = None,
     require_trailers: bool = True,
+    trailer_mode: str = "commit",
+    ledger_path: pathlib.Path | str | None = None,
+    notes_ref: str = DEFAULT_NOTES_REF,
+    enforcement: str = "strict",
     git: GitRunner = run_git,
 ) -> list[AuditFinding]:
     """
-    Audit the protected branch with exactly ONE `git log` invocation.
+    Audit the protected branch with a single `git log` pass (in `commit` and
+    `external-ledger` modes) or `git notes` resolution (`git-notes` mode).
 
     `tasks` maps task id (e.g. `T46`) -> `{status, merge_commit, owned_paths}`.
     """
+    if trailer_mode not in TRAILER_MODES:
+        raise ValueError(f"Unsupported trailer_mode: {trailer_mode!r}")
+    if enforcement not in ENFORCEMENT_MODES:
+        raise ValueError(f"Unsupported enforcement mode: {enforcement!r}")
+
     protected = gov.get("protected_branch", "main")
     since = since if since is not None else gov.get("audit_since")
     prefixes, findings = validate_exemptions(gov.get("exemptions", []))
@@ -601,19 +719,65 @@ def audit_history(
     )
     if res.returncode != 0:
         findings.append(AuditFinding(code="git_log_failed", severity="error", message=res.stderr.strip()))
-        return findings
+        return [replace(f, severity="warning") for f in findings] if enforcement == "advisory" else findings
 
     by_lower = {tid.lower(): tid for tid in tasks}
     orchestrator = list(gov.get("orchestrator_paths", []))
     seen_task_merges: dict[str, str] = {}
+    ledger_map = ledger_by_commit(ledger_path) if (trailer_mode == "external-ledger" and ledger_path is not None) else {}
 
     def exempted(sha: str) -> bool:
         return any(sha.startswith(p) for p in prefixes)
+
+    def _validate_task_landing(e: LogEntry, tid: str) -> None:
+        task = tasks[tid]
+        recorded = str(task.get("merge_commit") or "")
+        if not recorded or not e.sha.startswith(recorded.lower()) or len(recorded) < MIN_EXEMPTION_PREFIX:
+            findings.append(AuditFinding(code="merge_commit_mismatch", severity="error", commit_sha=e.sha, task_id=tid,
+                                         message=f"{tid}.merge_commit={recorded or '<unset>'} does not match this merge"))
+        if tid in seen_task_merges:
+            findings.append(AuditFinding(code="duplicate_task_merge", severity="error", commit_sha=e.sha, task_id=tid,
+                                         message=f"{tid} already merged by {seen_task_merges[tid][:10]}"))
+        else:
+            seen_task_merges[tid] = e.sha
+        if str(task.get("status", "")) not in {"done", "verified", "merged"}:
+            findings.append(AuditFinding(code="merge_of_unfinished_task", severity="error", commit_sha=e.sha, task_id=tid,
+                                         message=f"{tid} status is {task.get('status')!r}"))
+        owned = list(task.get("owned_paths", [])) + orchestrator
+        bad = out_of_bounds(e.files, owned)
+        if bad:
+            findings.append(AuditFinding(code="merge_out_of_bounds", severity="error", commit_sha=e.sha, task_id=tid,
+                                         message=f"merge of {tid} changes files outside owned_paths", paths=bad))
 
     for e in parse_audit_log(res.stdout):
         if exempted(e.sha):
             continue
         if not e.is_merge:
+            # In stealth/notes modes, a linear/squashed task landing commit may carry proof in ledger or git notes.
+            linear_tid: str | None = None
+            if trailer_mode == "external-ledger":
+                entry = ledger_map.get(e.sha.lower())
+                if entry and str(entry.get("task_id", "")).strip():
+                    raw_tid = str(entry["task_id"]).strip()
+                    linear_tid = by_lower.get(raw_tid.lower(), raw_tid)
+            elif trailer_mode == "git-notes":
+                guarded_probe = [f for f in e.files if is_guarded_path(f, gov)]
+                if guarded_probe:
+                    note = read_git_note(repo, e.sha, ref=notes_ref, git=git)
+                    raw_tid = note.get("Harness-Task", "").strip()
+                    if raw_tid:
+                        linear_tid = by_lower.get(raw_tid.lower(), raw_tid)
+
+            if linear_tid is not None:
+                if linear_tid not in tasks:
+                    findings.append(AuditFinding(
+                        code="spoofed_merge", severity="error", commit_sha=e.sha,
+                        task_id=linear_tid, message=f"{trailer_mode} proof names unknown task {linear_tid}",
+                    ))
+                else:
+                    _validate_task_landing(e, linear_tid)
+                continue
+
             guarded = [f for f in e.files if is_guarded_path(f, gov)]
             if guarded:
                 findings.append(AuditFinding(
@@ -624,7 +788,18 @@ def audit_history(
 
         m = _MERGE_SUBJECT_RE.match(e.subject)
         subject_tid = by_lower.get(m.group(1).lower()) if m else None
-        trailer_tids = {by_lower.get(t.lower(), t) for t in e.task_trailers}
+
+        if trailer_mode == "external-ledger":
+            entry = ledger_map.get(e.sha.lower())
+            raw_tid = str(entry.get("task_id", "")).strip() if entry else ""
+            trailer_tids = {by_lower.get(raw_tid.lower(), raw_tid)} if raw_tid else set()
+        elif trailer_mode == "git-notes":
+            note = read_git_note(repo, e.sha, ref=notes_ref, git=git)
+            raw_tid = note.get("Harness-Task", "").strip()
+            trailer_tids = {by_lower.get(raw_tid.lower(), raw_tid)} if raw_tid else set()
+        else:
+            trailer_tids = {by_lower.get(t.lower(), t) for t in e.task_trailers}
+
         if len(trailer_tids) > 1:
             findings.append(AuditFinding(code="spoofed_merge", severity="error", commit_sha=e.sha,
                                          message=f"multiple Harness-Task trailers {sorted(trailer_tids)}"))
@@ -649,28 +824,19 @@ def audit_history(
                 findings.append(AuditFinding(code="untracked_merge", severity="error", commit_sha=e.sha,
                                              message=f"merge of non-task branch touches guarded paths: {e.subject}", paths=guarded))
             continue
-        task = tasks[tid]
-        recorded = str(task.get("merge_commit") or "")
         if trailer_tid is None and require_trailers:
+            proof_label = {
+                "commit": "a Harness-Task trailer",
+                "git-notes": f"a git note in {notes_ref}",
+                "external-ledger": "an external-ledger entry",
+            }[trailer_mode]
             findings.append(AuditFinding(code="spoofed_merge", severity="error", commit_sha=e.sha, task_id=tid,
-                                         message="merge subject names a task but lacks a Harness-Task trailer"))
+                                         message=f"merge subject names a task but lacks {proof_label}"))
             continue
-        if not recorded or not e.sha.startswith(recorded.lower()) or len(recorded) < MIN_EXEMPTION_PREFIX:
-            findings.append(AuditFinding(code="merge_commit_mismatch", severity="error", commit_sha=e.sha, task_id=tid,
-                                         message=f"{tid}.merge_commit={recorded or '<unset>'} does not match this merge"))
-        if tid in seen_task_merges:
-            findings.append(AuditFinding(code="duplicate_task_merge", severity="error", commit_sha=e.sha, task_id=tid,
-                                         message=f"{tid} already merged by {seen_task_merges[tid][:10]}"))
-        else:
-            seen_task_merges[tid] = e.sha
-        if str(task.get("status", "")) not in {"done", "verified", "merged"}:
-            findings.append(AuditFinding(code="merge_of_unfinished_task", severity="error", commit_sha=e.sha, task_id=tid,
-                                         message=f"{tid} status is {task.get('status')!r}"))
-        owned = list(task.get("owned_paths", [])) + orchestrator
-        bad = out_of_bounds(e.files, owned)
-        if bad:
-            findings.append(AuditFinding(code="merge_out_of_bounds", severity="error", commit_sha=e.sha, task_id=tid,
-                                         message=f"merge of {tid} changes files outside owned_paths", paths=bad))
+        _validate_task_landing(e, tid)
+
+    if enforcement == "advisory":
+        return [replace(f, severity="warning") for f in findings]
     return findings
 
 
