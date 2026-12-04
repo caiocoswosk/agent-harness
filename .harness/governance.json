@@ -1,0 +1,31 @@
+{
+  "protected_branch": "main",
+  "audit_since": "harness-baseline",
+  "guarded_paths": [
+    "src/**",
+    "tests/**",
+    "scripts/**",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "uv.lock",
+    "poetry.lock",
+    "requirements*.txt",
+    ".harness/governance.json",
+    ".harness/capabilities.json",
+    ".githooks/**",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".agents/**",
+    ".claude/**",
+    ".github/**",
+    ".gitignore"
+  ],
+  "orchestrator_paths": [
+    "docs/plans/**",
+    "docs/tasks/**",
+    ".harness/local.json"
+  ],
+  "exemptions": [],
+  "require_trailers": true
+}
