@@ -51,6 +51,8 @@ TRAILER_TASK = "Harness-Task"
 TRAILER_CAPABILITY = "Harness-Capability"
 TRAILER_TREE = "Harness-Verified-Tree"
 TRAILER_HMAC = "Harness-Receipt-HMAC"
+LEASE_SYNC_MODES: tuple[str, ...] = ("remote", "local-only")
+TRAILER_MODES: tuple[str, ...] = ("commit", "git-notes", "external-ledger")
 
 _ZERO_SHA = "0" * 40
 _ACTIVE = (TaskStatus.RESERVED, TaskStatus.IN_PROGRESS)
@@ -119,13 +121,20 @@ class GitBranchLeaseCoordinator:
         remote: str = "origin",
         main_branch: str = "main",
         offline: bool = False,
+        lease_sync: str = "remote",
         clock: Callable[[], _dt.datetime] | None = None,
         merge_lock_timeout_sec: float = 30.0,
     ) -> None:
+        sync_mode = str(lease_sync).strip().lower()
+        if sync_mode not in LEASE_SYNC_MODES:
+            raise ProviderConfigError(
+                f"Unsupported lease_sync mode: {lease_sync!r} (expected one of {LEASE_SYNC_MODES})"
+            )
         self.repo_root = pathlib.Path(repo_root).resolve()
         self.remote = remote
         self.main_branch = main_branch
         self.offline = offline
+        self.lease_sync = sync_mode
         self._clock = clock or _utcnow
         self.merge_lock_timeout_sec = merge_lock_timeout_sec
 
@@ -138,11 +147,14 @@ class GitBranchLeaseCoordinator:
             raise ProviderConfigError(f"Invalid git remote name in URI: {uri.raw!r}")
         params = dict(uri.params)
         offline = str(params.get("offline", "")).strip().lower() in ("1", "true", "yes")
+        local_only = str(params.get("local_only", "")).strip().lower() in ("1", "true", "yes")
+        lease_sync = "local-only" if local_only else str(params.get("lease_sync", "remote")).strip().lower()
         return cls(
             root if root is not None else pathlib.Path.cwd(),
             remote=remote,
             main_branch=str(params.get("main", "main")),
             offline=offline,
+            lease_sync=lease_sync,
         )
 
     # ------------------------------------------------------------------ git
@@ -185,7 +197,7 @@ class GitBranchLeaseCoordinator:
 
     @property
     def online(self) -> bool:
-        if self.offline:
+        if self.offline or self.lease_sync == "local-only":
             return False
         return self._git("remote", "get-url", self.remote, check=False).returncode == 0
 
@@ -528,14 +540,21 @@ class GitBranchLeaseCoordinator:
         title: str = "",
         capability: str = "",
         receipt: VerificationReceipt | None = None,
+        trailer_mode: str = "commit",
     ) -> str:
         """
-        Merge `task/<id>` into main with Harness trailers (serialized + CAS).
+        Merge `task/<id>` into main with optional Harness trailers (serialized + CAS).
 
         Builds the merge commit with `git merge-tree --write-tree` (no worktree
         needed), advances `main` via CAS (and non-force push when online), and
         syncs the checked-out working tree if `main` is the current branch.
+        When `trailer_mode != "commit"` (e.g. `"external-ledger"` or `"git-notes"`),
+        `Harness-*` trailers are omitted from the commit message.
         """
+        if trailer_mode not in TRAILER_MODES:
+            raise ProviderConfigError(
+                f"Unsupported trailer_mode: {trailer_mode!r} (expected one of {TRAILER_MODES})"
+            )
         current = self.get_lease(task_id)
         if current is None or current.status != TaskStatus.VERIFIED:
             raise LeaseConflictError(f"Task {task_id} must be verified before merge")
@@ -554,15 +573,18 @@ class GitBranchLeaseCoordinator:
             if merged.returncode != 0:
                 raise LeaseConflictError(f"Merge conflict merging {task_branch(task_id)}")
             tree = merged.stdout.split()[0]
-            trailers = [f"{TRAILER_TASK}: {task_id}"]
-            if capability:
-                trailers.append(f"{TRAILER_CAPABILITY}: {capability}")
-            if receipt is not None:
-                trailers.append(f"{TRAILER_TREE}: {receipt.tree_sha}")
-                if receipt.hmac_sha256:
-                    trailers.append(f"{TRAILER_HMAC}: {receipt.hmac_sha256}")
             subject = f"Merge {task_branch(task_id)}" + (f": {title}" if title else "")
-            message = subject + "\n\n" + "\n".join(trailers) + "\n"
+            if trailer_mode == "commit":
+                trailers = [f"{TRAILER_TASK}: {task_id}"]
+                if capability:
+                    trailers.append(f"{TRAILER_CAPABILITY}: {capability}")
+                if receipt is not None:
+                    trailers.append(f"{TRAILER_TREE}: {receipt.tree_sha}")
+                    if receipt.hmac_sha256:
+                        trailers.append(f"{TRAILER_HMAC}: {receipt.hmac_sha256}")
+                message = subject + "\n\n" + "\n".join(trailers) + "\n"
+            else:
+                message = subject + "\n"
             merge_sha = self._git(
                 "commit-tree", tree, "-p", main, "-p", tip, "-F", "-",
                 env=_HARNESS_IDENTITY, input_text=message,
@@ -632,9 +654,11 @@ class GitBranchLeaseCoordinator:
 __all__ = [
     "GitBranchLeaseCoordinator",
     "GitCommandError",
+    "LEASE_SYNC_MODES",
     "LEASE_TRAILER",
     "TRAILER_CAPABILITY",
     "TRAILER_HMAC",
+    "TRAILER_MODES",
     "TRAILER_TASK",
     "TRAILER_TREE",
     "parse_trailers",
