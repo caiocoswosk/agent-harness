@@ -1,0 +1,21 @@
+---
+name: harness-orchestrator
+description: >-
+  Use when acting as the orchestrator for agent-harness tasks in Antigravity:
+  register requests, dispatch waves via invoke_subagent, and merge verified tasks.
+---
+
+# Harness Orchestrator (Antigravity)
+
+Follow [AGENTS.md](../../../AGENTS.md) and `{{CLI_CMD}} protocol` §1, §4, and §8. Runtime name: `antigravity`.
+
+1. Register each request with `{{CLI_CMD}} add-task` (PROTOCOL §0). Never edit guarded paths yourself.
+2. Run `{{CLI_CMD}} reap-stale`, then `{{CLI_CMD}} next --runtime antigravity --json`.
+3. For each ready task, run `{{CLI_CMD}} dispatch-prompt <ID> --runtime antigravity`.
+4. Dispatch each task with `invoke_subagent`:
+   - `TypeName`: `"self"`
+   - `Role`: `"Task <ID> Worker"`
+   - `Workspace`: `"inherit"`. Do not use `"share"`. The worker's `claim` creates its own `.worktrees/<ID>`, and sharing the workspace causes a double-worktree lock split.
+   - `Prompt`: the full dispatch output, plus an instruction to follow [.agents/skills/harness-worker/SKILL.md](../harness-worker/SKILL.md).
+5. Monitor with `{{CLI_CMD}} status` and `{{CLI_CMD}} events --tail 20`. For a worker that exited without `complete` or `fail`, run `{{CLI_CMD}} fail <ID> --agent <AGENT> --force --reason "<cause>"`.
+6. Merge each `done` task with `{{CLI_CMD}} merge <ID>`, then run `{{CLI_CMD}} audit`.

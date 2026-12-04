@@ -1,0 +1,213 @@
+{
+  "schema_version": 2,
+  "description": "Vendor-neutral 2D (model_class x reasoning_effort) capability matrix, cost optimizer weights, family-token classifier, and local override schema.",
+  "classes": [
+    "economy",
+    "standard",
+    "frontier"
+  ],
+  "efforts": [
+    "low",
+    "medium",
+    "high"
+  ],
+  "legacy_aliases": {
+    "trivial": "L1",
+    "low": "L2",
+    "medium": "L3",
+    "high": "L4",
+    "critical": "L5"
+  },
+  "levels": {
+    "L1": {
+      "rank": 1,
+      "profile": "Trivial / Mechanical",
+      "preferred_pairs": [
+        "economy:low",
+        "standard:low"
+      ],
+      "cost_ceiling": 3.0,
+      "allow_top_tier_standard": false
+    },
+    "L2": {
+      "rank": 2,
+      "profile": "Routine / Low-Risk",
+      "preferred_pairs": [
+        "economy:high",
+        "standard:low"
+      ],
+      "cost_ceiling": 5.0,
+      "allow_top_tier_standard": false
+    },
+    "L3": {
+      "rank": 3,
+      "profile": "Standard Engineering",
+      "preferred_pairs": [
+        "standard:medium"
+      ],
+      "cost_ceiling": 8.0,
+      "allow_top_tier_standard": false
+    },
+    "L4": {
+      "rank": 4,
+      "profile": "Complex / Escalation 1",
+      "preferred_pairs": [
+        "standard:high",
+        "frontier:medium"
+      ],
+      "cost_ceiling": 25.0,
+      "allow_top_tier_standard": false
+    },
+    "L5": {
+      "rank": 5,
+      "profile": "Critical / Final Retry",
+      "preferred_pairs": [
+        "frontier:high",
+        "standard:high"
+      ],
+      "cost_ceiling": 25.0,
+      "allow_top_tier_standard": true
+    }
+  },
+  "matrix": {
+    "economy:low": {
+      "max_level": "L1",
+      "cost_weight": 1.0
+    },
+    "economy:medium": {
+      "max_level": "L1",
+      "cost_weight": 1.5
+    },
+    "economy:high": {
+      "max_level": "L2",
+      "cost_weight": 2.0
+    },
+    "standard:low": {
+      "max_level": "L2",
+      "cost_weight": 3.0
+    },
+    "standard:medium": {
+      "max_level": "L3",
+      "cost_weight": 5.0
+    },
+    "standard:high": {
+      "max_level": "L4",
+      "cost_weight": 8.0
+    },
+    "frontier:low": {
+      "max_level": "L3",
+      "cost_weight": 10.0
+    },
+    "frontier:medium": {
+      "max_level": "L4",
+      "cost_weight": 15.0
+    },
+    "frontier:high": {
+      "max_level": "L5",
+      "cost_weight": 25.0
+    }
+  },
+  "classifier": {
+    "default_class": "standard",
+    "precedence": [
+      "economy",
+      "frontier",
+      "standard"
+    ],
+    "family_tokens": {
+      "economy": [
+        "economy",
+        "lite",
+        "mini",
+        "flash",
+        "haiku",
+        "hydrogen",
+        "small",
+        "nano",
+        "fast"
+      ],
+      "frontier": [
+        "frontier",
+        "opus",
+        "pro",
+        "ultra",
+        "carbon",
+        "o3",
+        "r1",
+        "flagship"
+      ],
+      "standard": [
+        "standard",
+        "sonnet",
+        "neon",
+        "balanced",
+        "default"
+      ]
+    }
+  },
+  "grant": {
+    "default_ttl_sec": 120,
+    "max_ttl_sec": 600
+  },
+  "escalation": {
+    "stages": [
+      {
+        "stage": 1,
+        "mode": "direct",
+        "label": "Direct",
+        "level_bump": 0,
+        "directives": [
+          "Implement directly against the plan specification and objective Definition of Done.",
+          "Keep changes minimal, idiomatic, and strictly within owned_paths.",
+          "Run the mandatory verification commands immediately after implementation."
+        ]
+      },
+      {
+        "stage": 2,
+        "mode": "diagnostic",
+        "label": "Diagnostic + Diff/Stderr",
+        "level_bump": 1,
+        "directives": [
+          "Reproduce the exact failure from the prior attempt before modifying code.",
+          "Inspect the prior attempt diff, stderr output, and repeated error signatures.",
+          "State the concrete root-cause hypothesis and add a targeted regression test covering the failure."
+        ]
+      },
+      {
+        "stage": 3,
+        "mode": "surgical_containment",
+        "label": "Surgical Containment",
+        "level_bump": 2,
+        "directives": [
+          "Freeze scope to the single minimal failing invariant; do not perform broad refactors.",
+          "Revert speculative edits outside the failing path and isolate the smallest reproducible slice.",
+          "If objective verification still cannot pass, fail cleanly with exact diagnostics for escalation."
+        ]
+      }
+    ]
+  },
+  "local_override_schema": {
+    "file": ".harness/local.json",
+    "section": "capability",
+    "properties": {
+      "model_overrides": "Mapping of model name or glob pattern -> economy | standard | frontier",
+      "selector_overrides": "Mapping of runtime -> selector_name -> {model_class, fixed_effort, can_override_effort}",
+      "top_tier_class": "frontier | standard (set to standard when frontier tier is unavailable)",
+      "cost_ceilings": "Optional mapping of L1..L5 -> float relative cost ceiling",
+      "grant_ttl_sec": "Optional integer grant TTL in seconds (bounded by grant.max_ttl_sec)",
+      "runtime_adapters": "Optional top-level per-runtime effort -> model display overrides (gitignored .harness/local.json only)"
+    },
+    "env_vars": {
+      "HARNESS_SESSION": "Live session spec formatted as <model>:<effort>",
+      "HARNESS_SESSION_MODEL": "Live session model identifier",
+      "HARNESS_SESSION_EFFORT": "Live session reasoning effort (low | medium | high)",
+      "HARNESS_MODEL_OVERRIDES": "JSON object or comma-separated model=class overrides",
+      "HARNESS_TOP_TIER_CLASS": "Override top-tier model class (frontier | standard)",
+      "HARNESS_ALLOW_OVERCOST": "Set to 1/true to allow over-ceiling dispatch",
+      "HARNESS_GRANT_TTL_SEC": "Override short-lived dispatch grant TTL in seconds",
+      "HARNESS_LOCAL_CONFIG": "Optional path to local override JSON file",
+      "HARNESS_TRANSCRIPT_PATH": "Optional path to live JSONL transcript for backend model introspection",
+      "HARNESS_GRANT_SECRET": "Optional shared HMAC secret for cross-process grant verification"
+    }
+  }
+}

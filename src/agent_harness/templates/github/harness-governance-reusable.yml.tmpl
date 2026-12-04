@@ -1,0 +1,18 @@
+name: harness-governance
+
+on:
+  push:
+    branches: [{{PROTECTED_BRANCH}}]
+  pull_request:
+    branches: [{{PROTECTED_BRANCH}}]
+
+permissions:
+  contents: read
+
+jobs:
+  governance:
+    uses: {{GITHUB_REPO}}/.github/workflows/governance.yml@{{HARNESS_REF}}
+    with:
+      protected-branch: {{PROTECTED_BRANCH}}
+      harness-repo: {{GITHUB_REPO}}
+      harness-ref: {{HARNESS_REF}}

@@ -1,0 +1,34 @@
+# {{PROJECT_NAME}} — Agent Instructions (Vendor-Neutral)
+
+> Applies to every AI coding agent working on this repository, regardless of vendor or runtime.
+> Run `{{CLI_CMD}} protocol` for the full normative specification.
+
+## 1. Roles
+
+- **Orchestrator** (one per session): the main agent. It never implements a task or edits a guarded path itself. It registers every request as a task, dispatches one worker per task, merges with `merge`, and audits with `audit`.
+- **Worker** (one per task): executes exactly one task through `claim → heartbeat → commit → verify → complete` (or `fail`), staying strictly inside its `owned_paths`.
+
+## 2. Core Commands
+
+```bash
+{{CLI_CMD}} add-task ...                    # register a request (PROTOCOL §0)
+{{CLI_CMD}} reap-stale                      # release stale leases
+{{CLI_CMD}} next --runtime <RUNTIME> --json # ready wave and selectors
+{{CLI_CMD}} dispatch-prompt <ID> --runtime <RUNTIME>
+{{CLI_CMD}} status && {{CLI_CMD}} events --tail 20
+{{CLI_CMD}} merge <ID>                      # only the orchestrator, only via the harness
+{{CLI_CMD}} audit
+```
+
+`--runtime` accepts any name (`--ecosystem` is an alias). Headless runners use `run-task`, `run-wave`, and `reserve-wave`; long commands use `exec`.
+
+## 3. Model Selection
+
+Tasks declare a capability level (`L1`–`L5`), never a hardcoded vendor model name. Ask the harness which selector and effort to use for a task (`{{CLI_CMD}} next --runtime <RUNTIME> --session <model>:<effort> --json`) and follow its routing and escalation decisions.
+
+## 4. Non-Negotiable Guarantees
+
+1. **Ownership:** a task never edits outside `owned_paths`. Overlaps are rejected at `claim`.
+2. **Verification:** only `verify` exit `0` followed by `complete` finishes a task. Prose is never proof.
+3. **Merge only via harness:** task branches reach `{{PROTECTED_BRANCH}}` only through `{{CLI_CMD}} merge <ID>`, which writes Git trailers and updates `docs/tasks/<ID>.md` atomically.
+4. **Audit:** `{{CLI_CMD}} audit` flags direct guarded commits, unmapped merges, and done tasks without a valid receipt.

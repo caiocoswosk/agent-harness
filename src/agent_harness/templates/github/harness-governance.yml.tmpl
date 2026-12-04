@@ -1,0 +1,38 @@
+name: harness-governance
+
+on:
+  push:
+    branches: [{{PROTECTED_BRANCH}}]
+  pull_request:
+    branches: [{{PROTECTED_BRANCH}}]
+
+permissions:
+  contents: read
+
+jobs:
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install agent-harness
+        run: pip install "git+https://github.com/{{GITHUB_REPO}}.git@{{HARNESS_REF}}"
+      - name: Ensure local protected branch ref for stateless audit
+        run: |
+          git config user.name "harness-ci"
+          git config user.email "harness-ci@users.noreply.github.com"
+          git fetch --no-tags origin +refs/heads/{{PROTECTED_BRANCH}}:refs/remotes/origin/{{PROTECTED_BRANCH}}
+          if [ "$(git rev-parse --abbrev-ref HEAD)" != "{{PROTECTED_BRANCH}}" ]; then
+            git branch -f {{PROTECTED_BRANCH}} origin/{{PROTECTED_BRANCH}}
+          fi
+      - name: Validate plan DAG and ownership
+        run: {{CLI_CMD}} validate-plan
+      - name: Stateless audit of the protected branch
+        run: {{CLI_CMD}} audit
+      - name: Pre-commit hook syntax
+        run: sh -n .githooks/pre-commit

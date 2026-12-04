@@ -1,0 +1,17 @@
+#!/bin/sh
+# agent-harness commit guard (vendor-neutral). Installed via `{{CLI_CMD}} bootstrap` or `{{CLI_CMD}} install-hooks`.
+# Blocks commits on the protected branch that stage guarded paths outside a harness task.
+# Emergency bypass: HARNESS_ALLOW_DIRECT_COMMIT=1 (must be followed by retroactive registration).
+top=$(git rev-parse --show-toplevel) || exit 1
+if command -v {{CLI_CMD}} >/dev/null 2>&1; then
+  exec {{CLI_CMD}} --root "$top" guard-commit --cwd "$top"
+fi
+if python3 -c "import agent_harness" >/dev/null 2>&1; then
+  exec python3 -m agent_harness --root "$top" guard-commit --cwd "$top"
+fi
+if [ "${HARNESS_ALLOW_DIRECT_COMMIT:-0}" = "1" ]; then
+  echo "[agent-harness pre-commit] WARNING: '{{CLI_CMD}}' not in PATH; bypassing via HARNESS_ALLOW_DIRECT_COMMIT=1." >&2
+  exit 0
+fi
+echo "[agent-harness pre-commit] ERROR: '{{CLI_CMD}}' not found in PATH. Install agent-harness or set HARNESS_ALLOW_DIRECT_COMMIT=1." >&2
+exit 1
