@@ -93,7 +93,7 @@ agent-harness bootstrap [OPTIONS]
 
 ### `inspect`
 
-Read-only repository scan reporting Git age (`greenfield` vs. `brownfield`), detected stacks/manifests/lockfiles, CI workflows, existing hooks (Husky, `pre-commit`, Lefthook, Overcommit, `core.hooksPath`), agent instruction files and their Git tracked status, LFS indicators, and recommended profile/enforcement settings.
+Read-only repository scan reporting Git age (`greenfield` vs. `brownfield`), detected stacks/manifests/lockfiles, CI workflows, existing hooks (Husky, `pre-commit`, Lefthook, Overcommit, `core.hooksPath`), agent instruction files and their Git tracked status, LFS indicators, and recommended profile/enforcement settings. See [Greenfield vs. Brownfield Setup](../guides/setup-greenfield-brownfield.md).
 
 ```bash
 agent-harness inspect [--json]
@@ -101,7 +101,7 @@ agent-harness inspect [--json]
 
 ### `setup`
 
-Two-phase repository setup: Phase 1 runs `inspect_repository()` read-only; Phase 2 applies storage profile, governance enforcement, human approval mode, workflow preset, explicit delivery strategy, and verification mode, previews the compiled Mermaid flowchart, and writes `WORKFLOW.md` (`<docs_dir>/WORKFLOW.md` in non-stealth profiles, `<harness_home>/WORKFLOW.md` in stealth profiles so `git status` remains clean). Never silently hides delivery or verification defaults.
+Two-phase repository setup: Phase 1 runs `inspect_repository()` read-only; Phase 2 applies storage profile, governance enforcement, human approval mode (`config.json` `human_approval.mode`), workflow preset (`default_workflow`), explicit delivery strategy, and verification mode, previews the compiled Mermaid flowchart, and writes `WORKFLOW.md` (`<docs_dir>/WORKFLOW.md` in non-stealth profiles, `<harness_home>/WORKFLOW.md` in stealth profiles so `git status` remains clean). Never silently hides delivery or verification defaults. See [Greenfield vs. Brownfield Setup](../guides/setup-greenfield-brownfield.md).
 
 ```bash
 agent-harness setup [OPTIONS]
@@ -113,9 +113,9 @@ agent-harness setup [OPTIONS]
 - `--approval-mode <mode>`: Human approval mode (`chat_or_cli` or `cli_only`; default: `chat_or_cli`).
 - `--delivery <strategy>`: Explicit delivery strategy (`local-merge`, `pull-request`, `branch-only`).
 - `--verification <mode>`: Explicit verification mode (`local`, `ci`, `hybrid`).
-- `--reconfigure`: Reconfigure existing configuration, evolve the active workflow version, and regenerate `WORKFLOW.md`.
+- `--reconfigure`: Reconfigure existing configuration, evolve the active workflow version (`vN -> vN+1`), and regenerate `WORKFLOW.md`.
 - `--non-interactive`: Run non-interactively without prompting `stdin`.
-- `--json`: Output structured JSON setup report including Phase 1 inspection, Phase 2 explicit choices, `workflow_md_path`, and `mermaid_preview`.
+- `--json`: Output structured JSON setup report including Phase 1 inspection, Phase 2 explicit choices, `explicit_notices`, `workflow_md_path`, and `mermaid_preview`.
 
 ### `doctor`
 
@@ -173,11 +173,11 @@ agent-harness install-hooks
 
 ### `workflow`
 
-Manage declarative versioned workflows (`<harness_home>/workflows/<id>.json` with immutable snapshots in `history/`), Mermaid diagrams, and read-only workflow insights.
+Manage declarative versioned workflows (`<harness_home>/workflows/<id>.json` with immutable snapshots in `<harness_home>/workflows/history/<id>.v<N>.json`), Mermaid diagrams, and read-only workflow insights. See [Custom, Mutable Workflows](../guides/custom-workflows.md) and [`workflow.json` Schema](./schemas.md#7-workflowjson-schema-v2).
 
 #### `workflow list`
 
-List all registered workflows (with active version, stage IDs, and available historical versions) alongside bundled presets.
+List all registered workflows (with active version, stage IDs, `applies_to` tags, and available historical versions) alongside bundled presets.
 
 ```bash
 agent-harness workflow list [--json]
@@ -185,7 +185,7 @@ agent-harness workflow list [--json]
 
 #### `workflow show`
 
-Show a workflow definition (active version or an immutable historical snapshot).
+Show a workflow definition (active version or an immutable historical snapshot via `--version <N>`).
 
 ```bash
 agent-harness workflow show <workflow_id> [--version <N>] [--json]
@@ -193,7 +193,7 @@ agent-harness workflow show <workflow_id> [--version <N>] [--json]
 
 #### `workflow add`
 
-Register a new workflow from a bundled preset (`minimal`, `dev-standard`, `product-full`, `hybrid-research`) or a JSON file.
+Register a new workflow from a bundled preset (`minimal`, `dev-standard`, `product-full`, `hybrid-research`) or a JSON file, writing both the active definition and its immutable `v1` snapshot. If neither `--preset` nor `--from-file` is passed, uses the preset matching `<workflow_id>` if available or falls back to `minimal`.
 
 ```bash
 agent-harness workflow add <workflow_id> [--preset <name> | --from-file <path>] [--overwrite] [--json]
@@ -201,19 +201,20 @@ agent-harness workflow add <workflow_id> [--preset <name> | --from-file <path>] 
 
 #### `workflow edit`
 
-Evolve an existing workflow definition, automatically bumping its version (`vN -> vN+1`) while preserving immutable history snapshots.
+Evolve an existing workflow definition, validating DAG acyclicity/reachability, automatically bumping its version (`vN -> vN+1`), preserving immutable history snapshots, and reporting any active items still on prior versions.
 
 ```bash
 agent-harness workflow edit <workflow_id> [OPTIONS]
 ```
 
 - `--add-stage <id>`: Stage ID to insert (paired with `--name`, `--actor`, `--mode`, `--capability`, `--after`, `--before`, `--optional`, `--artifact`, `--gate`, `--on-reject`).
-- `--remove-stage <id>`: Stage ID to remove cleanly.
-- `--set-delivery <strategy|json>`: Update delivery strategy (`local-merge`, `pull-request`, `branch-only`, or JSON object; optional `--merge-owner`, `--dependent-policy`, `--stage`).
-- `--set-verification <mode|json>`: Update verification mode (`local`, `ci`, `hybrid`, or JSON object; optional `--stage`).
+- `--gate <spec>`: Repeatable gate specification for `--add-stage`. Accepts bare gate names (`receipt_valid`), `<type>:<arg>` shorthands (`human_approval:cli_only`, `artifact_exists:file://...`, `artifact_modified:file://...`, `artifact_attested:mcp://...`, `plan_exists:file://...`, `command:pytest`), or a raw JSON gate object.
+- `--remove-stage <id>`: Stage ID to remove cleanly (rewiring incoming `next` transitions to the removed stage's `next`).
+- `--set-delivery <strategy|json>`: Update delivery strategy (`local-merge`, `pull-request`, `branch-only`, or JSON object; optional `--merge-owner <human|harness|auto>`, `--dependent-policy <wait_for_merge|stacked_pr>`, `--stage <id>`).
+- `--set-verification <mode|json>`: Update verification mode (`local`, `ci`, `hybrid`, or JSON object; optional `--stage <id>`).
 - `--description <text>`: Update workflow description.
 - `--from-file <path>`: Replace workflow definition from a JSON file (version auto-bumped).
-- `--json`: Output structured JSON result including any active items still on prior versions.
+- `--json`: Output structured JSON result including `active_items_on_previous_versions`.
 
 #### `workflow migrate`
 
@@ -224,14 +225,14 @@ agent-harness workflow migrate <workflow_id> --to-version <N> [--policy grandfat
 ```
 
 - `--to-version <N>` (required): Target workflow version.
-- `--policy <grandfather|migrate>`: Strategy A (`grandfather`, default) keeps active items on their birth version; Strategy B (`migrate`) moves active items to version `N`.
-- `--map <old=new>` (repeatable): Explicit stage mapping for removed or renamed stages.
+- `--policy <grandfather|migrate>`: Strategy A (`grandfather`, default) keeps active items on their birth version snapshot; Strategy B (`migrate`) moves active items to version `N`.
+- `--map <old=new>` (repeatable): Explicit stage mapping required when an active item's current stage was removed or renamed.
 - `--include-earlier <skip|run>`: Mark newly inserted earlier stages `grandfathered_skipped` (`skip`, default) or run them retroactively (`run`).
-- `--json`: Output structured JSON migration report.
+- `--json`: Output structured JSON migration report (`grandfathered`, `migrated`, `details`).
 
 #### `workflow diagram`
 
-Compile a workflow into a Mermaid `flowchart TD` diagram or full `WORKFLOW.md` document, optionally overlaid with live work-item stage statuses (`:::done`, `:::active`, `:::blocked`, `:::skipped`, `:::pending`).
+Compile a workflow into a Mermaid `flowchart TD` diagram or full `WORKFLOW.md` document (`--markdown` or `--out *.md`), optionally overlaid with live work-item stage statuses (`:::done`, `:::active`, `:::blocked`, `:::skipped`, `:::pending`). When `--live` is passed without `--item`, auto-selects the item if exactly one active item exists for the workflow.
 
 ```bash
 agent-harness workflow diagram [<workflow_id>] [--item <ITEM_ID>] [--version <N>] [--live] [--markdown] [--out <path>]
@@ -239,7 +240,7 @@ agent-harness workflow diagram [<workflow_id>] [--item <ITEM_ID>] [--version <N>
 
 #### `workflow insights`
 
-Analyze local `events.jsonl` logs and work items read-only (never mutates workflows) to surface data-backed suggestions (`skipped_stage`, `recurring_reclassification`, `emerging_pattern`).
+Analyze local `events.jsonl` logs and work items read-only (`"mutated": false` — never mutates workflows) to surface data-backed suggestions (`skipped_stage`, `recurring_reclassification`, `emerging_pattern`).
 
 ```bash
 agent-harness workflow insights [--min-occurrences <N>] [--json]
@@ -247,11 +248,11 @@ agent-harness workflow insights [--min-occurrences <N>] [--json]
 
 ### `item`
 
-Manage optional Level 1 tracked work items (`<state_dir>/items/<ITEM_ID>.json`) across declarative workflow stages.
+Manage optional Level 1 tracked work items (`<state_dir>/items/<ITEM_ID>.json`) across declarative workflow stages. See [`WorkItem` Schema](./schemas.md#8-workitem-state_diritemsitem_idjson).
 
 #### `item start`
 
-Start a Level 1 work item on an explicit workflow (`--workflow`) or auto-classified workflow (`--auto`).
+Start a Level 1 work item on an explicit workflow (`--workflow`) or deterministically auto-classified workflow (`--auto`, scoring `applies_to`, `workflow_id`, `description`, and stage names via `classify_request()`). Captures initial SHA-256 baseline hashes for the entry stage.
 
 ```bash
 agent-harness item start --title <title> [--workflow <id> | --auto] [--request <text>] [--id <ITEM_ID>] [--actor <actor>] [--json]
@@ -259,7 +260,7 @@ agent-harness item start --title <title> [--workflow <id> | --auto] [--request <
 
 #### `item show`
 
-Show detailed state, stage progress, approvals, attestations, and next command for `<item_id>`.
+Show detailed state, stage progress, approvals, attestations, linked tasks, and next command for `<item_id>`.
 
 ```bash
 agent-harness item show <item_id> [--json]
@@ -275,7 +276,7 @@ agent-harness item list [--json]
 
 #### `item advance`
 
-Evaluate all gates and required artifacts for the current stage and advance `<item_id>` to the next stage (or skip an optional stage with `--skip`).
+Evaluate all gates and required artifacts (`file://`, `mcp://`, `url://`, `human_approval`, `command`, `tasks_registered_and_valid`, `all_tasks_delivered`, `receipt_valid`, `ci_passed`, `pr_merged`) for the current stage and advance `<item_id>` to `stage.next`, or skip an optional/skippable stage with `--skip` (audited with `--skip-reason`). Exits `0` if advanced, `1` if any gate fails (persisting any newly supplied `--attest` records), or `2` on invalid `--attest` syntax.
 
 ```bash
 agent-harness item advance <item_id> [--actor <actor>] [--skip] [--skip-reason <text>] [--attest <uri>=<summary> ...] [--json]
@@ -283,7 +284,7 @@ agent-harness item advance <item_id> [--actor <actor>] [--skip] [--skip-reason <
 
 #### `item approve`
 
-Record human approval for `<item_id>`'s current stage, strictly enforcing `human_approval.mode` from `config.json` and stage gates (`cli_only` rejects `--via chat` with exit `2`).
+Record human approval for `<item_id>`'s current stage, strictly enforcing `human_approval.mode` from `config.json` and stage gates. When the effective mode is `cli_only` (note: project-level `cli_only` overrides stage-level `chat_or_cli`), submitting `--via chat` is rejected with exit code `2` (`ApprovalModeError`).
 
 ```bash
 agent-harness item approve <item_id> [--via cli|chat] [--actor <actor>] [--note <text>] [--json]
@@ -291,7 +292,7 @@ agent-harness item approve <item_id> [--via cli|chat] [--actor <actor>] [--note 
 
 #### `item reject`
 
-Reject `<item_id>`'s current stage, rolling back to `stage.on_reject` when configured or marking the stage `blocked`.
+Reject `<item_id>`'s current stage, rolling back to `stage.on_reject` (resetting intervening stage statuses and approvals) or marking the stage `blocked` when `on_reject` is unset.
 
 ```bash
 agent-harness item reject <item_id> --reason <text> [--actor <actor>] [--json]
@@ -299,7 +300,7 @@ agent-harness item reject <item_id> --reason <text> [--actor <actor>] [--json]
 
 #### `item reclassify`
 
-Reclassify `<item_id>` to another workflow (`--to <workflow_id>`), preserving completed stages, history, attestations, and linked tasks while inserting any missing earlier stages from the target workflow.
+Reclassify `<item_id>` to another workflow (`--to <workflow_id>`), preserving `completed_stages`, `history`, `attestations`, `approvals`, and linked `task_ids` while inserting any missing earlier stages and routing `current_stage` to the earliest incomplete stage of the target workflow.
 
 ```bash
 agent-harness item reclassify <item_id> --to <workflow_id> --reason <text> [--actor <actor>] [--json]
@@ -307,7 +308,7 @@ agent-harness item reclassify <item_id> --to <workflow_id> --reason <text> [--ac
 
 ### `guide`
 
-Render a concise, dynamic execution brief for an AI agent working on either a Level 1 `WorkItem` (`I01`, `F01`, etc.) or a Level 2 `Task` (`T01`, etc.), detailing the current stage/task, required artifacts, active gates, `scope_guard` checklist, and exact next command.
+Render a concise, dynamic execution brief for an AI agent working on either a Level 1 `WorkItem` (`I01`, `CH03`, etc.) or a Level 2 `Task` (`T01`, etc.), detailing the current stage/task, required artifacts, active gates, `scope_guard` checklist (inherited onto linked tasks as well), effective `approval_mode`, and exact `next_command`.
 
 ```bash
 agent-harness guide <id> [--json]
