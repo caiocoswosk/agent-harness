@@ -1,8 +1,9 @@
 """
-2D (Model Class x Reasoning Effort) Capability Router, `inherit` Guard,
-Mid-Session Drift Gate, and 3-Stage Cognitive Escalation Engine.
+100% Vendor-Agnostic 2D (Model Class x Reasoning Effort) Capability Router,
+Runtime Capability Handshake, Budget Profiles, Pluggable Session Introspection,
+Mid-Session Drift Gate, 3-Stage Cognitive Escalation, and Empirical Model Telemetry.
 
-Pure Python 3 stdlib, O(1) evaluation (< 1 ms), zero hardcoded vendor SKUs.
+Pure Python 3.10+ stdlib, O(1) evaluation (< 1 ms), zero hardcoded vendor tables or SKUs.
 """
 
 from __future__ import annotations
@@ -16,19 +17,30 @@ import os
 import pathlib
 import re
 import secrets
+import tempfile
+from collections import defaultdict
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Mapping, NamedTuple, Sequence
+from typing import Any, Mapping, NamedTuple, Protocol, Sequence, runtime_checkable
 
-from .ports import DispatchGrant, HarnessError, TaskSpec
+from .ports import (
+    DispatchGrant,
+    HarnessError,
+    RuntimeMenu,
+    RuntimeMenuSelector,
+    TaskSpec,
+)
 
 # ---------------------------------------------------------------------------
-# Constants & Canonical Vocabularies
+# Constants & Canonical Vocabularies (100% Timeless & Vendor-Agnostic)
 # ---------------------------------------------------------------------------
 
 MODEL_CLASSES: tuple[str, ...] = ("economy", "standard", "frontier")
 EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 CAPABILITY_LEVELS: tuple[str, ...] = ("L1", "L2", "L3", "L4", "L5")
+BUDGET_PROFILES: tuple[str, ...] = ("budget", "balanced", "quality")
+DEFAULT_BUDGET_PROFILE = "balanced"
+
 LEVEL_RANK: Mapping[str, int] = MappingProxyType(
     {"L1": 1, "L2": 2, "L3": 3, "L4": 4, "L5": 5}
 )
@@ -64,8 +76,11 @@ DEFAULT_CONFIG_PATH = pathlib.Path(__file__).resolve().parents[1] / "data" / "ca
 DEFAULT_LOCAL_PATH = pathlib.Path(__file__).resolve().parents[1] / "data" / "local.json"
 DEFAULT_GRANT_TTL_SEC = 120
 MAX_GRANT_TTL_SEC = 600
+RUNTIME_MENU_SCHEMA_VERSION = 1
+MODEL_INSIGHTS_SCHEMA_VERSION = 1
 
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_RUNTIME_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _UNKNOWN_TOKENS = frozenset({"", "unknown", "none", "null", "unset", "auto"})
 
 
@@ -75,7 +90,7 @@ _UNKNOWN_TOKENS = frozenset({"", "unknown", "none", "null", "unset", "auto"})
 
 
 class CapabilityConfigError(HarnessError):
-    """Raised when capability configuration or overrides are malformed."""
+    """Raised when capability configuration, runtime menu, or overrides are malformed."""
 
 
 class CapabilityGateError(HarnessError):
@@ -118,6 +133,25 @@ def _parse_bool_env(raw: str | None) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _atomic_write_json(path: pathlib.Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def normalize_effort(value: str | None) -> str | None:
     """Normalize reasoning effort to 'low' | 'medium' | 'high', or None if unknown."""
     if value is None:
@@ -140,6 +174,18 @@ def normalize_model_class(value: str | None) -> str | None:
     if cleaned in MODEL_CLASSES:
         return cleaned
     raise ValueError(f"Unsupported model class: {value!r}")
+
+
+def normalize_budget_profile(value: str | None) -> str:
+    """Normalize budget profile to 'budget' | 'balanced' | 'quality'."""
+    if value is None:
+        return DEFAULT_BUDGET_PROFILE
+    cleaned = str(value).strip().lower()
+    if not cleaned or cleaned in _UNKNOWN_TOKENS:
+        return DEFAULT_BUDGET_PROFILE
+    if cleaned in BUDGET_PROFILES:
+        return cleaned
+    raise ValueError(f"Unsupported budget profile: {value!r}")
 
 
 def normalize_capability_level(
@@ -276,7 +322,6 @@ def introspect_transcript_model(
         if size > max_tail_bytes:
             fh.seek(size - max_tail_bytes)
             chunk = fh.read()
-            # Drop potentially truncated leading line from seek boundary.
             newline_idx = chunk.find(b"\n")
             if newline_idx != -1:
                 chunk = chunk[newline_idx + 1 :]
@@ -289,7 +334,7 @@ def introspect_transcript_model(
 
 
 def _resolve_transcript_candidate(path: pathlib.Path) -> pathlib.Path | None:
-    """Resolve a file or Antigravity brain directory to an existing transcript.jsonl file."""
+    """Resolve a file or session artifact directory to an existing transcript.jsonl file."""
     expanded = path.expanduser()
     if expanded.is_file():
         return expanded
@@ -318,15 +363,16 @@ def discover_transcript_path(
     env: Mapping[str, str] | None = None,
 ) -> pathlib.Path | None:
     """
-    Resolve an active conversation `transcript.jsonl` when explicit path, brain dir,
+    Resolve an active conversation `transcript.jsonl` when explicit path, session dir,
     or conversation environment metadata is provided.
 
-    Never blindly scans unrelated sessions on disk when no transcript, brain directory,
-    or conversation identifier is supplied.
+    Uses generic HARNESS_* env variables (and runtime-scoped ANTIGRAVITY_* vars when
+    running under that runtime) without hardcoding commercial vendor directory names.
+    Never blindly scans unrelated sessions on disk.
     """
     env_map = os.environ if env is None else env
     rt_norm = str(runtime or "").strip().lower()
-    allow_antigravity_env = rt_norm in ("", "antigravity", "agy", "generic")
+    allow_agy_env = rt_norm in ("", "antigravity", "agy", "generic")
 
     # 1. Explicit transcript_path argument or HARNESS_TRANSCRIPT_PATH
     direct = transcript_path if transcript_path is not None else env_map.get("HARNESS_TRANSCRIPT_PATH")
@@ -334,20 +380,18 @@ def discover_transcript_path(
         return _resolve_transcript_candidate(pathlib.Path(str(direct).strip()))
 
     # Resolve conversation identifier when supplied
-    raw_conv_id = conversation_id
-    if not raw_conv_id:
-        raw_conv_id = env_map.get("HARNESS_CONVERSATION_ID")
-    if not raw_conv_id and allow_antigravity_env:
+    raw_conv_id = conversation_id or env_map.get("HARNESS_CONVERSATION_ID")
+    if not raw_conv_id and allow_agy_env:
         raw_conv_id = env_map.get("ANTIGRAVITY_CONVERSATION_ID")
     conv_id = str(raw_conv_id).strip() if raw_conv_id else ""
     if conv_id and not _is_safe_conversation_id(conv_id):
         conv_id = ""
 
-    # 2. Explicit brain / artifact directory (<appDataDir>/brain/<id> or <appDataDir>/brain)
+    # 2. Explicit session / brain / artifact directory
     raw_brain = brain_dir
     if raw_brain is None:
-        raw_brain = env_map.get("HARNESS_BRAIN_DIR")
-    if raw_brain is None and allow_antigravity_env:
+        raw_brain = env_map.get("HARNESS_BRAIN_DIR") or env_map.get("HARNESS_ARTIFACT_DIR")
+    if raw_brain is None and allow_agy_env:
         raw_brain = env_map.get("ANTIGRAVITY_BRAIN_DIR") or env_map.get("ANTIGRAVITY_ARTIFACT_DIR")
     if raw_brain is not None and str(raw_brain).strip():
         bp = pathlib.Path(str(raw_brain).strip()).expanduser()
@@ -359,24 +403,27 @@ def discover_transcript_path(
             if found is not None:
                 return found
 
-    # 3. Conversation ID under <appDataDir>/brain/<id>/.system_generated/logs/transcript.jsonl
+    # 3. Conversation ID under <app_data_dir>/brain/<id> or <app_data_dir>/sessions/<id>
     if conv_id:
         candidate_dirs: list[pathlib.Path] = []
         raw_app_data = app_data_dir
         if raw_app_data is None:
             raw_app_data = env_map.get("HARNESS_APP_DATA_DIR")
-        if raw_app_data is None and allow_antigravity_env:
+        if raw_app_data is None and allow_agy_env:
             raw_app_data = env_map.get("ANTIGRAVITY_APP_DATA_DIR") or env_map.get("ANTIGRAVITY_DATA_DIR")
 
         if raw_app_data is not None and str(raw_app_data).strip():
             base = pathlib.Path(str(raw_app_data).strip()).expanduser()
             candidate_dirs.append(base / "brain" / conv_id)
+            candidate_dirs.append(base / "sessions" / conv_id)
             candidate_dirs.append(base / conv_id)
         else:
             home_env = env_map.get("HOME")
             home_dir = pathlib.Path(home_env).expanduser() if home_env else pathlib.Path.home()
-            candidate_dirs.append(home_dir / ".gemini" / "antigravity-cli" / "brain" / conv_id)
-            candidate_dirs.append(home_dir / ".gemini" / "antigravity" / "brain" / conv_id)
+            xdg_data = env_map.get("XDG_DATA_HOME")
+            data_base = pathlib.Path(xdg_data).expanduser() if xdg_data else (home_dir / ".local" / "share")
+            candidate_dirs.append(data_base / "agent-harness" / "sessions" / conv_id)
+            candidate_dirs.append(home_dir / ".agent-harness" / "sessions" / conv_id)
 
         for cand_dir in candidate_dirs:
             found = _resolve_transcript_candidate(cand_dir)
@@ -424,6 +471,25 @@ class LevelSpec:
 
 
 @dataclass(frozen=True)
+class BudgetProfileSpec:
+    """Vendor-agnostic budget policy ('budget' | 'balanced' | 'quality')."""
+
+    name: str
+    description: str
+    cost_ceilings: Mapping[str, float]
+    forbid_classes: frozenset[str] = frozenset()
+    preferred_pairs: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    prefer_order: bool = False
+
+    def __post_init__(self) -> None:
+        norm_name = normalize_budget_profile(self.name)
+        object.__setattr__(self, "name", norm_name)
+        object.__setattr__(self, "forbid_classes", frozenset(self.forbid_classes))
+
+
+@dataclass(frozen=True)
 class EscalationStageSpec:
     """Configuration for one stage of the 3-stage cognitive escalation ladder."""
 
@@ -459,68 +525,542 @@ class SelectorSpec:
 
 
 class SelectorRecommendation(NamedTuple):
-    """Default versionless (selector, effort) recommendation for a runtime and capability level."""
+    """Abstract (selector, effort) recommendation for a runtime and capability level."""
 
     selector: str
     effort: str
 
 
-# Built-in versionless subagent selector profiles per runtime (zero hardcoded model versions).
+# Universal vendor-agnostic fallback: zero hardcoded commercial runtime tables.
 DEFAULT_RUNTIME_SELECTORS: Mapping[str, tuple[SelectorSpec, ...]] = MappingProxyType(
     {
-        "claude_code": (
-            SelectorSpec(name="haiku", model_class="economy", can_override_effort=True),
-            SelectorSpec(name="sonnet", model_class="standard", can_override_effort=True),
-            SelectorSpec(name="opus", model_class="frontier", can_override_effort=True),
-            SelectorSpec(name="inherit", is_inherit=True, can_override_effort=True),
-        ),
-        "antigravity": (
-            SelectorSpec(
-                name="flash_lite",
-                model_class="economy",
-                can_override_effort=False,
-                fixed_effort="low",
-            ),
-            SelectorSpec(
-                name="flash",
-                model_class="economy",
-                can_override_effort=False,
-                fixed_effort="high",
-            ),
-            SelectorSpec(
-                name="pro",
-                model_class="standard",
-                can_override_effort=False,
-                fixed_effort="high",
-            ),
-            SelectorSpec(name="inherit", is_inherit=True, can_override_effort=False),
-        ),
         "generic": (
             SelectorSpec(name="inherit", is_inherit=True, can_override_effort=False),
         ),
     }
 )
 
-_RUNTIME_PROFILE_ALIASES: Mapping[str, str] = MappingProxyType(
-    {
-        "claude": "claude_code",
-        "claude-code": "claude_code",
-        "claude_code": "claude_code",
-        "antigravity": "antigravity",
-        "agy": "antigravity",
+
+def _default_budget_profiles(levels: Mapping[str, LevelSpec]) -> dict[str, BudgetProfileSpec]:
+    """Built-in fallback budget profile specs if omitted from a custom capabilities.json."""
+    balanced_ceilings = MappingProxyType({lvl: levels[lvl].cost_ceiling for lvl in CAPABILITY_LEVELS})
+    return {
+        "budget": BudgetProfileSpec(
+            name="budget",
+            description="Cost-conscious policy: tighter cost ceilings; blocks frontier unless allow_overcost is enabled.",
+            cost_ceilings=MappingProxyType(
+                {"L1": 2.0, "L2": 3.0, "L3": 5.0, "L4": 8.0, "L5": 8.0}
+            ),
+            forbid_classes=frozenset({"frontier"}),
+            preferred_pairs=MappingProxyType({}),
+            prefer_order=False,
+        ),
+        "balanced": BudgetProfileSpec(
+            name="balanced",
+            description="Default 2D policy: L1-L2 -> economy, L3-L4 -> standard, L5 -> frontier.",
+            cost_ceilings=balanced_ceilings,
+            forbid_classes=frozenset(),
+            preferred_pairs=MappingProxyType({}),
+            prefer_order=False,
+        ),
+        "quality": BudgetProfileSpec(
+            name="quality",
+            description="Maximum quality policy: unlocks standard:high and frontier starting at L3/L4.",
+            cost_ceilings=MappingProxyType(
+                {"L1": 5.0, "L2": 8.0, "L3": 15.0, "L4": 25.0, "L5": 25.0}
+            ),
+            forbid_classes=frozenset(),
+            preferred_pairs=MappingProxyType(
+                {
+                    "L3": ("standard:high", "frontier:medium", "frontier:low", "standard:medium"),
+                    "L4": ("frontier:medium", "frontier:high", "standard:high"),
+                    "L5": ("frontier:high", "standard:high"),
+                }
+            ),
+            prefer_order=True,
+        ),
     }
-)
 
 
-def _canonical_runtime_profile(runtime: str | None) -> str:
-    rt = str(runtime or "generic").strip().lower() or "generic"
-    mapped = _RUNTIME_PROFILE_ALIASES.get(rt, rt)
-    return mapped if mapped in DEFAULT_RUNTIME_SELECTORS else "generic"
+# ---------------------------------------------------------------------------
+# Runtime Capability Handshake (`runtime-menu-<runtime>.json`)
+# ---------------------------------------------------------------------------
 
 
-def default_selectors_for_runtime(runtime: str | None) -> tuple[SelectorSpec, ...]:
-    """Return the built-in versionless SelectorSpec tuple for a runtime."""
-    return DEFAULT_RUNTIME_SELECTORS[_canonical_runtime_profile(runtime)]
+def _runtime_slug(runtime: str | None) -> str:
+    raw = str(runtime or "generic").strip().lower()
+    slug = _RUNTIME_SLUG_RE.sub("-", raw).strip("-")
+    return slug or "generic"
+
+
+def runtime_menu_path(
+    state_dir: str | pathlib.Path,
+    runtime: str | None = None,
+) -> pathlib.Path:
+    """Return the ephemeral session menu cache path under `<state_dir>`."""
+    base = pathlib.Path(state_dir)
+    if runtime is not None and str(runtime).strip():
+        return base / f"runtime-menu-{_runtime_slug(runtime)}.json"
+    return base / "runtime-menu.json"
+
+
+def _normalize_runtime_menu(
+    runtime: str,
+    menu_data: RuntimeMenu | Mapping[str, Any],
+    *,
+    now: dt.datetime | None = None,
+) -> RuntimeMenu:
+    rt_norm = str(runtime or "").strip().lower()
+    if isinstance(menu_data, RuntimeMenu):
+        raw: dict[str, Any] = menu_data.to_dict()
+    elif isinstance(menu_data, Mapping):
+        raw = dict(menu_data)
+    else:
+        raise CapabilityConfigError(
+            f"menu_data must be a RuntimeMenu or mapping, got {type(menu_data).__name__}"
+        )
+
+    eff_runtime = rt_norm or str(raw.get("runtime", "")).strip().lower() or "generic"
+    registered_at = str(raw.get("registered_at") or "").strip() or _format_iso(_utc_now(now))
+
+    raw_session_model = str(raw.get("session_model") or "").strip()
+    if raw_session_model.lower() in _UNKNOWN_TOKENS:
+        raw_session_model = ""
+
+    raw_session_class = raw.get("session_class")
+    session_class = ""
+    if raw_session_class is not None and str(raw_session_class).strip():
+        try:
+            norm_cls = normalize_model_class(str(raw_session_class))
+        except ValueError as exc:
+            raise CapabilityConfigError(str(exc)) from exc
+        session_class = norm_cls or ""
+
+    raw_session_effort = raw.get("session_effort")
+    session_effort = ""
+    if raw_session_effort is not None and str(raw_session_effort).strip():
+        try:
+            norm_eff = normalize_effort(str(raw_session_effort))
+        except ValueError as exc:
+            raise CapabilityConfigError(str(exc)) from exc
+        session_effort = norm_eff or ""
+
+    can_override_effort = bool(raw.get("can_override_effort", False))
+    raw_selectors = raw.get("selectors")
+    if raw_selectors is None:
+        raw_selectors = ()
+    if not isinstance(raw_selectors, (list, tuple)):
+        raise CapabilityConfigError("RuntimeMenu 'selectors' must be a list or tuple")
+
+    normalized_selectors: list[RuntimeMenuSelector] = []
+    seen: set[str] = set()
+    for item in raw_selectors:
+        if isinstance(item, RuntimeMenuSelector):
+            sel_dict = item.to_dict()
+        elif isinstance(item, Mapping):
+            sel_dict = dict(item)
+        else:
+            raise CapabilityConfigError(
+                f"Invalid selector entry in RuntimeMenu: {item!r}"
+            )
+
+        name = str(sel_dict.get("name") or "").strip()
+        if not name:
+            raise CapabilityConfigError("RuntimeMenu selector missing non-empty 'name'")
+        if name in seen:
+            continue
+        seen.add(name)
+
+        is_inherit = bool(sel_dict.get("is_inherit", False) or name.lower() == "inherit")
+        raw_cls = sel_dict.get("model_class")
+        model_class = ""
+        if not is_inherit and raw_cls is not None and str(raw_cls).strip():
+            try:
+                norm_c = normalize_model_class(str(raw_cls))
+            except ValueError as exc:
+                raise CapabilityConfigError(str(exc)) from exc
+            model_class = norm_c or ""
+
+        raw_fixed = sel_dict.get("fixed_effort")
+        fixed_effort = ""
+        if raw_fixed is not None and str(raw_fixed).strip():
+            try:
+                norm_f = normalize_effort(str(raw_fixed))
+            except ValueError as exc:
+                raise CapabilityConfigError(str(exc)) from exc
+            fixed_effort = norm_f or ""
+
+        sel_can_override = bool(
+            sel_dict["can_override_effort"]
+            if "can_override_effort" in sel_dict
+            else (False if fixed_effort else can_override_effort)
+        )
+
+        normalized_selectors.append(
+            RuntimeMenuSelector(
+                name=name,
+                model_class=model_class,
+                fixed_effort=fixed_effort,
+                can_override_effort=sel_can_override,
+                is_inherit=is_inherit,
+            )
+        )
+
+    schema_version = int(raw.get("schema_version", RUNTIME_MENU_SCHEMA_VERSION))
+    return RuntimeMenu(
+        runtime=eff_runtime,
+        registered_at=registered_at,
+        session_model=raw_session_model,
+        session_class=session_class,
+        session_effort=session_effort,
+        can_override_effort=can_override_effort,
+        selectors=tuple(normalized_selectors),
+        schema_version=schema_version,
+    )
+
+
+def register_runtime_menu(
+    state_dir: str | pathlib.Path,
+    runtime: str,
+    menu_data: RuntimeMenu | Mapping[str, Any],
+    *,
+    now: dt.datetime | None = None,
+) -> RuntimeMenu:
+    """
+    Validate and persist an ephemeral Runtime Capability Handshake menu under
+    `<state_dir>/runtime-menu-<runtime>.json`.
+    """
+    menu = _normalize_runtime_menu(runtime, menu_data, now=now)
+    target = runtime_menu_path(state_dir, menu.runtime)
+    _atomic_write_json(target, menu.to_dict())
+    return menu
+
+
+def load_runtime_menu(
+    state_dir: str | pathlib.Path | None,
+    runtime: str | None = None,
+) -> RuntimeMenu | None:
+    """
+    Load a persisted `RuntimeMenu` from `<state_dir>/runtime-menu-<runtime>.json`,
+    falling back to `<state_dir>/runtime-menu.json` if present and matching.
+    Returns None when no menu has been registered yet.
+    """
+    if state_dir is None:
+        return None
+    base = pathlib.Path(state_dir)
+    if not base.exists():
+        return None
+
+    candidates: list[pathlib.Path] = []
+    rt_slug = _runtime_slug(runtime) if runtime is not None and str(runtime).strip() else None
+    if rt_slug is not None:
+        candidates.append(base / f"runtime-menu-{rt_slug}.json")
+    candidates.append(base / "runtime-menu.json")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CapabilityConfigError(f"Malformed runtime menu cache {path}: {exc}") from exc
+        if not isinstance(raw, Mapping):
+            raise CapabilityConfigError(f"Runtime menu cache must be a JSON object: {path}")
+        menu = _normalize_runtime_menu(str(raw.get("runtime") or runtime or "generic"), raw)
+        if rt_slug is not None and path.name == "runtime-menu.json":
+            menu_slug = _runtime_slug(menu.runtime)
+            if menu_slug not in (rt_slug, "generic"):
+                continue
+        return menu
+
+    return None
+
+
+def runtime_menu_to_selectors(menu: RuntimeMenu) -> tuple[SelectorSpec, ...]:
+    """Convert a registered `RuntimeMenu` into concrete `SelectorSpec` entries."""
+    if not menu.selectors:
+        return (
+            SelectorSpec(
+                name="inherit",
+                is_inherit=True,
+                can_override_effort=menu.can_override_effort,
+            ),
+        )
+    specs: list[SelectorSpec] = []
+    for item in menu.selectors:
+        specs.append(
+            SelectorSpec(
+                name=item.name,
+                model_class=item.model_class or None,
+                can_override_effort=bool(item.can_override_effort),
+                fixed_effort=item.fixed_effort or None,
+                is_inherit=bool(item.is_inherit or item.name.lower() == "inherit"),
+            )
+        )
+    return tuple(specs)
+
+
+def default_selectors_for_runtime(
+    runtime: str | None = None,
+    *,
+    state_dir: str | pathlib.Path | None = None,
+    runtime_menu: RuntimeMenu | None = None,
+) -> tuple[SelectorSpec, ...]:
+    """
+    Return the active `SelectorSpec` tuple for a runtime.
+
+    Checks an explicit `runtime_menu` or persisted `<state_dir>/runtime-menu-<runtime>.json`
+    first; otherwise returns the universal `inherit`-only fallback (zero vendor tables).
+    """
+    menu = runtime_menu if runtime_menu is not None else load_runtime_menu(state_dir, runtime)
+    if menu is not None:
+        return runtime_menu_to_selectors(menu)
+    return DEFAULT_RUNTIME_SELECTORS["generic"]
+
+
+# ---------------------------------------------------------------------------
+# Extensible SessionIntrospector Registry (Zero Vendor SKU Tables)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SessionIntrospectionResult:
+    """Normalized live session metadata returned by a `SessionIntrospector`."""
+
+    parent_model: str | None = None
+    parent_effort: str | None = None
+    parent_class: str | None = None
+    can_override_effort: bool | None = None
+    selectors: tuple[SelectorSpec, ...] = ()
+    source: str = "introspector"
+    declared_model: str | None = None
+    override_declared: bool = False
+
+
+@runtime_checkable
+class SessionIntrospector(Protocol):
+    """Pluggable contract for inspecting live session metadata from env, transcript, or CLI."""
+
+    name: str
+
+    def introspect(
+        self,
+        *,
+        runtime: str = "generic",
+        env: Mapping[str, str] | None = None,
+        transcript_path: str | pathlib.Path | None = None,
+        conversation_id: str | None = None,
+        app_data_dir: str | pathlib.Path | None = None,
+        brain_dir: str | pathlib.Path | None = None,
+        prefer_transcript: bool = True,
+    ) -> SessionIntrospectionResult | None:
+        ...
+
+
+class EnvSessionIntrospector:
+    """Default introspector reading generic HARNESS_SESSION* environment variables."""
+
+    name = "env"
+
+    def introspect(
+        self,
+        *,
+        runtime: str = "generic",
+        env: Mapping[str, str] | None = None,
+        transcript_path: str | pathlib.Path | None = None,
+        conversation_id: str | None = None,
+        app_data_dir: str | pathlib.Path | None = None,
+        brain_dir: str | pathlib.Path | None = None,
+        prefer_transcript: bool = True,
+    ) -> SessionIntrospectionResult | None:
+        env_map = os.environ if env is None else env
+        spec_raw = env_map.get("HARNESS_SESSION")
+        env_effort = env_map.get("HARNESS_SESSION_EFFORT")
+        spec_model, spec_effort = parse_session_spec(spec_raw, default_effort=env_effort)
+        model = spec_model or env_map.get("HARNESS_SESSION_MODEL")
+        if model is not None:
+            model = str(model).strip()
+            if model.lower() in _UNKNOWN_TOKENS:
+                model = None
+        if model is None and spec_effort is None:
+            return None
+        return SessionIntrospectionResult(
+            parent_model=model,
+            parent_effort=spec_effort,
+            source="env",
+            declared_model=model,
+            override_declared=False,
+        )
+
+
+class TranscriptSessionIntrospector:
+    """Default introspector discovering and reading live JSONL transcript metadata."""
+
+    name = "transcript"
+
+    def introspect(
+        self,
+        *,
+        runtime: str = "generic",
+        env: Mapping[str, str] | None = None,
+        transcript_path: str | pathlib.Path | None = None,
+        conversation_id: str | None = None,
+        app_data_dir: str | pathlib.Path | None = None,
+        brain_dir: str | pathlib.Path | None = None,
+        prefer_transcript: bool = True,
+    ) -> SessionIntrospectionResult | None:
+        env_map = os.environ if env is None else env
+        t_path = discover_transcript_path(
+            transcript_path,
+            conversation_id=conversation_id,
+            app_data_dir=app_data_dir,
+            brain_dir=brain_dir,
+            runtime=runtime,
+            env=env_map,
+        )
+        if t_path is None:
+            return None
+        t_model, t_effort = introspect_transcript_model(t_path)
+        if t_model is None and t_effort is None:
+            return None
+        return SessionIntrospectionResult(
+            parent_model=t_model,
+            parent_effort=t_effort,
+            source="transcript",
+            override_declared=bool(prefer_transcript),
+        )
+
+
+@dataclass(frozen=True)
+class _RegisteredIntrospector:
+    name: str
+    priority: int
+    introspector: SessionIntrospector
+
+
+_INTROSPECTOR_REGISTRY: list[_RegisteredIntrospector] = []
+
+
+def reset_introspectors() -> None:
+    """Restore the `SessionIntrospector` registry to its default vendor-agnostic introspectors."""
+    _INTROSPECTOR_REGISTRY.clear()
+    _INTROSPECTOR_REGISTRY.append(_RegisteredIntrospector("env", 10, EnvSessionIntrospector()))
+    _INTROSPECTOR_REGISTRY.append(
+        _RegisteredIntrospector("transcript", 20, TranscriptSessionIntrospector())
+    )
+
+
+def register_introspector(
+    introspector: SessionIntrospector,
+    *,
+    name: str | None = None,
+    priority: int = 100,
+) -> None:
+    """Register (or replace by name) a pluggable `SessionIntrospector`."""
+    resolved_name = str(name or getattr(introspector, "name", "")).strip()
+    if not resolved_name:
+        raise ValueError("Introspector must have a non-empty name")
+    if not callable(getattr(introspector, "introspect", None)):
+        raise TypeError("Introspector must implement an introspect(...) method")
+
+    _INTROSPECTOR_REGISTRY[:] = [
+        entry for entry in _INTROSPECTOR_REGISTRY if entry.name != resolved_name
+    ]
+    _INTROSPECTOR_REGISTRY.append(
+        _RegisteredIntrospector(resolved_name, int(priority), introspector)
+    )
+    _INTROSPECTOR_REGISTRY.sort(key=lambda e: (e.priority, e.name))
+
+
+def unregister_introspector(name: str) -> bool:
+    """Remove a registered `SessionIntrospector` by name. Returns True if removed."""
+    before = len(_INTROSPECTOR_REGISTRY)
+    _INTROSPECTOR_REGISTRY[:] = [e for e in _INTROSPECTOR_REGISTRY if e.name != name]
+    return len(_INTROSPECTOR_REGISTRY) < before
+
+
+def list_introspectors() -> tuple[str, ...]:
+    """Return registered introspector names in execution priority order."""
+    return tuple(e.name for e in _INTROSPECTOR_REGISTRY)
+
+
+def introspect_session(
+    *,
+    runtime: str = "generic",
+    env: Mapping[str, str] | None = None,
+    transcript_path: str | pathlib.Path | None = None,
+    conversation_id: str | None = None,
+    app_data_dir: str | pathlib.Path | None = None,
+    brain_dir: str | pathlib.Path | None = None,
+    prefer_transcript: bool = True,
+) -> SessionIntrospectionResult:
+    """Run all registered `SessionIntrospector` plugins and merge their observations."""
+    env_map = os.environ if env is None else env
+    resolved_model: str | None = None
+    resolved_effort: str | None = None
+    resolved_class: str | None = None
+    resolved_can_override: bool | None = None
+    resolved_selectors: tuple[SelectorSpec, ...] = ()
+    resolved_source = "env"
+    declared_model: str | None = None
+    override_declared = False
+
+    for entry in list(_INTROSPECTOR_REGISTRY):
+        result = entry.introspector.introspect(
+            runtime=runtime,
+            env=env_map,
+            transcript_path=transcript_path,
+            conversation_id=conversation_id,
+            app_data_dir=app_data_dir,
+            brain_dir=brain_dir,
+            prefer_transcript=prefer_transcript,
+        )
+        if result is None:
+            continue
+
+        if result.declared_model is not None and declared_model is None:
+            declared_model = result.declared_model
+
+        if result.parent_model is not None:
+            if resolved_model is None or result.override_declared:
+                resolved_model = result.parent_model
+                resolved_source = result.source or entry.name
+                if result.override_declared:
+                    override_declared = True
+
+        if result.parent_effort is not None:
+            if resolved_effort is None or result.override_declared:
+                resolved_effort = result.parent_effort
+
+        if result.parent_class is not None:
+            if resolved_class is None or result.override_declared:
+                resolved_class = result.parent_class
+
+        if result.can_override_effort is not None:
+            resolved_can_override = bool(result.can_override_effort)
+
+        if result.selectors:
+            resolved_selectors = tuple(result.selectors)
+
+    return SessionIntrospectionResult(
+        parent_model=resolved_model,
+        parent_effort=resolved_effort,
+        parent_class=resolved_class,
+        can_override_effort=resolved_can_override,
+        selectors=resolved_selectors,
+        source=resolved_source,
+        declared_model=declared_model,
+        override_declared=override_declared,
+    )
+
+
+# Initialize default vendor-agnostic introspectors at import time.
+reset_introspectors()
+
+
+# ---------------------------------------------------------------------------
+# Session Envelope, Decisions & Escalation Contracts
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -536,6 +1076,7 @@ class SessionEnvelope:
     top_tier_class: str = "frontier"
     session_source: str = "explicit"
     declared_model: str | None = None
+    handshake_recommended: bool = False
 
     def __post_init__(self) -> None:
         runtime_norm = str(self.runtime or "generic").strip().lower() or "generic"
@@ -557,6 +1098,8 @@ class SessionEnvelope:
             raise ValueError(f"top_tier_class must be 'standard' or 'frontier', got {top_tier!r}")
         object.__setattr__(self, "top_tier_class", top_tier)
 
+        object.__setattr__(self, "handshake_recommended", bool(self.handshake_recommended))
+
         if not self.selectors:
             default_sel = (
                 SelectorSpec(
@@ -572,7 +1115,7 @@ class SessionEnvelope:
 
 @dataclass(frozen=True)
 class CapabilityDecision:
-    """Result of evaluating capability and cost gates for a task dispatch."""
+    """Result of evaluating capability, budget profile, and cost gates for a task dispatch."""
 
     allowed: bool
     exit_code: int
@@ -591,6 +1134,8 @@ class CapabilityDecision:
     grant: DispatchGrant | None = None
     reason: str = ""
     rejected_candidates: tuple[str, ...] = ()
+    budget_profile: str = DEFAULT_BUDGET_PROFILE
+    handshake_recommended: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -611,7 +1156,13 @@ class CapabilityDecision:
             "grant": self.grant.to_dict() if self.grant is not None else None,
             "reason": self.reason,
             "rejected_candidates": list(self.rejected_candidates),
+            "budget_profile": self.budget_profile,
+            "handshake_recommended": self.handshake_recommended,
         }
+
+
+# Backwards-compatible & public alias for CapabilityDecision
+DispatchDecision = CapabilityDecision
 
 
 @dataclass(frozen=True)
@@ -685,6 +1236,13 @@ class CapabilityConfig:
     escalation_stages: Mapping[int, EscalationStageSpec] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    budget_profiles: Mapping[str, BudgetProfileSpec] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    budget_profile: str = DEFAULT_BUDGET_PROFILE
+    local_cost_ceilings: Mapping[str, float] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
 
 def _parse_model_overrides_env(raw: str | None) -> dict[str, str]:
@@ -713,9 +1271,10 @@ def load_capability_config(
     config_path: str | pathlib.Path | None = None,
     *,
     local_path: str | pathlib.Path | None = None,
+    budget_profile: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> CapabilityConfig:
-    """Load `.harness/capabilities.json` merged with optional `.harness/local.json` and env overrides."""
+    """Load `capabilities.json` merged with optional `.harness/local.json` and env overrides."""
     env_map = os.environ if env is None else env
     cfg_file = pathlib.Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     if not cfg_file.is_file():
@@ -771,7 +1330,41 @@ def load_capability_config(
                 cost_weight=float(cell_raw["cost_weight"]),
             )
 
-    # Parse heuristic classifier
+    # Parse budget profiles
+    budget_profiles_dict = _default_budget_profiles(levels_dict)
+    raw_profiles = raw.get("budget_profiles")
+    if isinstance(raw_profiles, Mapping):
+        for p_name, p_raw in raw_profiles.items():
+            if not isinstance(p_raw, Mapping):
+                continue
+            try:
+                norm_p = normalize_budget_profile(str(p_name))
+            except ValueError as exc:
+                raise CapabilityConfigError(str(exc)) from exc
+            base_prof = budget_profiles_dict[norm_p]
+            ceilings = dict(base_prof.cost_ceilings)
+            for lvl_k, ceil_v in (p_raw.get("cost_ceilings") or {}).items():
+                lvl_n = normalize_capability_level(str(lvl_k), legacy_aliases=legacy_aliases)
+                ceilings[lvl_n] = float(ceil_v)
+            forbid_set: set[str] = set()
+            for fc in p_raw.get("forbid_classes") or ():
+                norm_fc = normalize_model_class(str(fc))
+                if norm_fc is not None:
+                    forbid_set.add(norm_fc)
+            pref_map: dict[str, tuple[str, ...]] = {}
+            for lvl_k, pairs_v in (p_raw.get("preferred_pairs") or {}).items():
+                lvl_n = normalize_capability_level(str(lvl_k), legacy_aliases=legacy_aliases)
+                pref_map[lvl_n] = tuple(str(x).strip().lower() for x in (pairs_v or ()) if str(x).strip())
+            budget_profiles_dict[norm_p] = BudgetProfileSpec(
+                name=norm_p,
+                description=str(p_raw.get("description", base_prof.description)),
+                cost_ceilings=MappingProxyType(ceilings),
+                forbid_classes=frozenset(forbid_set),
+                preferred_pairs=MappingProxyType(pref_map),
+                prefer_order=bool(p_raw.get("prefer_order", base_prof.prefer_order)),
+            )
+
+    # Parse generic fallback classifier
     raw_classifier = raw.get("classifier") or {}
     default_class = normalize_model_class(str(raw_classifier.get("default_class", "standard"))) or "standard"
     raw_prec = raw_classifier.get("precedence") or ["economy", "frontier", "standard"]
@@ -816,7 +1409,9 @@ def load_capability_config(
     exact_overrides: dict[str, str] = {}
     glob_overrides: list[tuple[str, str]] = []
     selector_overrides: dict[str, dict[str, dict[str, Any]]] = {}
+    local_cost_ceilings: dict[str, float] = {}
     top_tier_class = "frontier"
+    active_budget_profile = DEFAULT_BUDGET_PROFILE
 
     if local_override_path is not None and local_override_path.is_file():
         local_raw = json.loads(local_override_path.read_text(encoding="utf-8"))
@@ -847,8 +1442,15 @@ def load_capability_config(
         if section.get("top_tier_class"):
             top_tier_class = normalize_model_class(str(section["top_tier_class"])) or "frontier"
 
+        if section.get("budget_profile"):
+            try:
+                active_budget_profile = normalize_budget_profile(str(section["budget_profile"]))
+            except ValueError as exc:
+                raise CapabilityConfigError(str(exc)) from exc
+
         for lvl_key, ceil_val in (section.get("cost_ceilings") or {}).items():
             lvl_norm = normalize_capability_level(str(lvl_key), legacy_aliases=legacy_aliases)
+            local_cost_ceilings[lvl_norm] = float(ceil_val)
             old = levels_dict[lvl_norm]
             levels_dict[lvl_norm] = LevelSpec(
                 level=old.level,
@@ -862,7 +1464,7 @@ def load_capability_config(
         if section.get("grant_ttl_sec") is not None:
             grant_ttl_sec = int(section["grant_ttl_sec"])
 
-    # Merge env overrides (highest precedence)
+    # Merge env overrides (higher precedence than local.json)
     for pat, cls_val in _parse_model_overrides_env(env_map.get("HARNESS_MODEL_OVERRIDES")).items():
         cls_norm = normalize_model_class(cls_val)
         if cls_norm is None:
@@ -874,6 +1476,18 @@ def load_capability_config(
 
     if env_map.get("HARNESS_TOP_TIER_CLASS"):
         top_tier_class = normalize_model_class(env_map["HARNESS_TOP_TIER_CLASS"]) or "frontier"
+
+    if env_map.get("HARNESS_BUDGET_PROFILE"):
+        try:
+            active_budget_profile = normalize_budget_profile(env_map["HARNESS_BUDGET_PROFILE"])
+        except ValueError as exc:
+            raise CapabilityConfigError(str(exc)) from exc
+
+    if budget_profile is not None:
+        try:
+            active_budget_profile = normalize_budget_profile(budget_profile)
+        except ValueError as exc:
+            raise CapabilityConfigError(str(exc)) from exc
 
     if env_map.get("HARNESS_GRANT_TTL_SEC"):
         grant_ttl_sec = int(env_map["HARNESS_GRANT_TTL_SEC"])
@@ -903,11 +1517,14 @@ def load_capability_config(
         grant_ttl_sec=grant_ttl_sec,
         max_grant_ttl_sec=max_grant_ttl_sec,
         escalation_stages=MappingProxyType(escalation_stages),
+        budget_profiles=MappingProxyType(budget_profiles_dict),
+        budget_profile=active_budget_profile,
+        local_cost_ceilings=MappingProxyType(local_cost_ceilings),
     )
 
 
 # ---------------------------------------------------------------------------
-# Session Envelope Builder
+# Session Envelope Builder (4-Layer Vendor-Agnostic Resolution)
 # ---------------------------------------------------------------------------
 
 
@@ -917,6 +1534,7 @@ def build_session_envelope(
     session_spec: str | None = None,
     parent_model: str | None = None,
     parent_effort: str | None = None,
+    parent_class: str | None = None,
     selectors: Sequence[SelectorSpec] | None = None,
     can_override_effort: bool | None = None,
     top_tier_class: str | None = None,
@@ -926,58 +1544,115 @@ def build_session_envelope(
     brain_dir: str | pathlib.Path | None = None,
     prefer_transcript: bool = True,
     config: CapabilityConfig | None = None,
+    state_dir: str | pathlib.Path | None = None,
+    runtime_menu: RuntimeMenu | None = None,
     env: Mapping[str, str] | None = None,
 ) -> SessionEnvelope:
     """
-    Build a normalized live SessionEnvelope from CLI flags, env vars, and optional transcript.
-
-    When `selectors` is omitted, populates the built-in versionless `DEFAULT_RUNTIME_SELECTORS`
-    profile for the target runtime, merged with any `selector_overrides` from `.harness/local.json`.
-    When a transcript path is provided or auto-discovered and `prefer_transcript=True`, the observed
-    backend model from the transcript overrides a stale UI/CLI declared model while recording
-    `declared_model`.
+    Build a normalized live SessionEnvelope using the 4-layer vendor-agnostic resolution order:
+      1. Registered `RuntimeMenu` (explicit `runtime_menu` or `<state_dir>/runtime-menu-<runtime>.json`)
+      2. Extensible `SessionIntrospector` registry (generic env vars & transcript discovery)
+      3. Optional user `.harness/local.json` `selector_overrides` / `model_overrides`
+      4. Universal `inherit`-only fallback (setting `handshake_recommended=True`)
     """
     env_map = os.environ if env is None else env
     cfg = config if config is not None else load_capability_config(env=env_map)
 
     rt_norm = str(runtime or "generic").strip().lower() or "generic"
-    profile_key = _canonical_runtime_profile(rt_norm)
 
-    effective_session_spec = session_spec if session_spec is not None else env_map.get("HARNESS_SESSION")
-    env_effort = env_map.get("HARNESS_SESSION_EFFORT")
-    spec_model, spec_effort = parse_session_spec(effective_session_spec, default_effort=env_effort)
+    # Layer 1: Registered RuntimeMenu (handshake cache)
+    menu = runtime_menu if runtime_menu is not None else load_runtime_menu(state_dir, rt_norm)
 
-    resolved_model = parent_model if parent_model is not None else (spec_model or env_map.get("HARNESS_SESSION_MODEL"))
-    resolved_effort = parent_effort if parent_effort is not None else spec_effort
-    source = "explicit" if (session_spec is not None or parent_model is not None) else "env"
-    declared_model = resolved_model
-
-    t_path = discover_transcript_path(
-        transcript_path,
+    # Layer 2: Pluggable SessionIntrospector registry
+    introspected = introspect_session(
+        runtime=rt_norm,
+        env=env_map,
+        transcript_path=transcript_path,
         conversation_id=conversation_id,
         app_data_dir=app_data_dir,
         brain_dir=brain_dir,
-        runtime=rt_norm,
-        env=env_map,
-    )
-    if t_path is not None:
-        t_model, t_effort = introspect_transcript_model(t_path)
-        if t_model is not None and (prefer_transcript or not resolved_model):
-            resolved_model = t_model
-            source = "transcript"
-        if t_effort is not None and (prefer_transcript or not resolved_effort):
-            resolved_effort = t_effort
-
-    rt_overrides = (
-        cfg.selector_overrides.get(rt_norm)
-        or cfg.selector_overrides.get(profile_key)
-        or ({} if profile_key != "generic" else cfg.selector_overrides.get("generic", {}))
+        prefer_transcript=prefer_transcript,
     )
 
-    using_defaults = selectors is None
-    base_selectors: Sequence[SelectorSpec] = (
-        DEFAULT_RUNTIME_SELECTORS[profile_key] if using_defaults else selectors
+    # Merge explicit CLI arguments with introspected env/transcript and runtime menu
+    spec_model, spec_effort = parse_session_spec(session_spec)
+    explicit_model = parent_model if parent_model is not None else spec_model
+    explicit_effort = parent_effort if parent_effort is not None else spec_effort
+    explicit_class = parent_class
+
+    if explicit_model is not None:
+        resolved_model: str | None = explicit_model
+        declared_model: str | None = explicit_model
+        source = "explicit"
+    elif introspected.parent_model is not None:
+        resolved_model = introspected.parent_model
+        declared_model = introspected.declared_model or introspected.parent_model
+        source = introspected.source
+    elif menu is not None and menu.session_model:
+        resolved_model = menu.session_model
+        declared_model = menu.session_model
+        source = "runtime_menu"
+    else:
+        resolved_model = None
+        declared_model = None
+        source = "env"
+
+    if explicit_effort is not None:
+        resolved_effort: str | None = explicit_effort
+    elif introspected.parent_effort is not None:
+        resolved_effort = introspected.parent_effort
+    elif menu is not None and menu.session_effort:
+        resolved_effort = menu.session_effort
+    else:
+        resolved_effort = None
+
+    # Transcript / high-priority override_declared introspector wins over stale declared model
+    if introspected.override_declared:
+        if introspected.parent_model is not None and (prefer_transcript or not resolved_model):
+            if declared_model is None:
+                declared_model = resolved_model
+            resolved_model = introspected.parent_model
+            source = introspected.source
+        if introspected.parent_effort is not None and (prefer_transcript or not resolved_effort):
+            resolved_effort = introspected.parent_effort
+
+    if explicit_class is not None:
+        resolved_class: str | None = explicit_class
+    elif introspected.parent_class is not None:
+        resolved_class = introspected.parent_class
+    elif menu is not None and menu.session_class and (
+        not resolved_model or resolved_model == menu.session_model
+    ):
+        resolved_class = menu.session_class
+    else:
+        resolved_class = None
+
+    # Layer 3: Local `.harness/local.json` selector_overrides
+    rt_overrides = cfg.selector_overrides.get(rt_norm) or (
+        cfg.selector_overrides.get("generic", {}) if rt_norm == "generic" else {}
     )
+
+    # Resolve selector list across layers 1 -> 2 -> 3 -> 4
+    using_caller_selectors = selectors is not None
+    handshake_recommended = False
+    if using_caller_selectors:
+        base_selectors: Sequence[SelectorSpec] = selectors  # type: ignore[assignment]
+        inferred_can_override = True
+    elif menu is not None:
+        base_selectors = runtime_menu_to_selectors(menu)
+        inferred_can_override = bool(menu.can_override_effort)
+    elif introspected.selectors:
+        base_selectors = introspected.selectors
+        inferred_can_override = (
+            bool(introspected.can_override_effort)
+            if introspected.can_override_effort is not None
+            else any(s.can_override_effort for s in introspected.selectors)
+        )
+    else:
+        # Layer 4: Universal inherit-only fallback (unless local overrides add selectors)
+        base_selectors = DEFAULT_RUNTIME_SELECTORS["generic"]
+        inferred_can_override = bool(rt_overrides)
+        handshake_recommended = not bool(rt_overrides)
 
     resolved_selectors: list[SelectorSpec] = []
     seen_names: set[str] = set()
@@ -998,7 +1673,7 @@ def build_session_envelope(
         else:
             resolved_selectors.append(sel)
 
-    if using_defaults:
+    if not using_caller_selectors:
         for sel_name, override in rt_overrides.items():
             if sel_name in seen_names:
                 continue
@@ -1015,22 +1690,38 @@ def build_session_envelope(
 
     effective_top_tier = top_tier_class if top_tier_class is not None else cfg.top_tier_class
     effective_can_override = (
-        (profile_key != "antigravity") if can_override_effort is None else bool(can_override_effort)
+        inferred_can_override if can_override_effort is None else bool(can_override_effort)
     )
 
     return SessionEnvelope(
         runtime=rt_norm,
         parent_model=resolved_model,
         parent_effort=resolved_effort,
+        parent_class=resolved_class,
         can_override_effort=effective_can_override,
         selectors=tuple(resolved_selectors),
         top_tier_class=effective_top_tier,
         session_source=source,
         declared_model=declared_model,
+        handshake_recommended=handshake_recommended,
     )
 
 
-def _preferred_effort_for_level(level: str, cfg: CapabilityConfig) -> str:
+def _preferred_effort_for_level(
+    level: str,
+    cfg: CapabilityConfig,
+    *,
+    budget_profile: str | None = None,
+) -> str:
+    prof_name = normalize_budget_profile(budget_profile or cfg.budget_profile)
+    prof = cfg.budget_profiles.get(prof_name)
+    if prof is not None and level in prof.preferred_pairs:
+        for pair in prof.preferred_pairs[level]:
+            if ":" in pair:
+                _, eff = pair.rsplit(":", 1)
+                norm = normalize_effort(eff)
+                if norm is not None:
+                    return norm
     spec = cfg.levels[level]
     for pair in spec.preferred_pairs:
         if ":" in pair:
@@ -1047,27 +1738,30 @@ def default_selector_for_level(
     config: CapabilityConfig | None = None,
     *,
     attempt: int = 1,
+    state_dir: str | pathlib.Path | None = None,
+    runtime_menu: RuntimeMenu | None = None,
+    budget_profile: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> SelectorRecommendation:
     """
-    Return the optimal versionless `(selector, effort)` recommendation for a runtime and level
-    even when live `--session` metadata is omitted (e.g. for `status` tables and legacy callers).
-
-    Uses `DEFAULT_RUNTIME_SELECTORS` (merged with any `.harness/local.json` `selector_overrides`)
-    and the 2D capability matrix from `capabilities.json`. Falls back to `("inherit", effort)`
-    when no explicit runtime selector satisfies the target level within budget.
+    Return the optimal `(selector, effort)` recommendation for a runtime and capability level
+    using the 4-layer resolution order (registered RuntimeMenu -> introspector -> local overrides
+    -> universal `inherit`-only fallback).
     """
     env_map = os.environ if env is None else env
     cfg = config if config is not None else load_capability_config(env=env_map)
+    eff_profile = normalize_budget_profile(budget_profile or cfg.budget_profile)
 
     base_level = normalize_capability_level(level, legacy_aliases=cfg.legacy_aliases)
     eff_level = escalated_level(base_level, attempt)
-    preferred_effort = _preferred_effort_for_level(eff_level, cfg)
+    preferred_effort = _preferred_effort_for_level(eff_level, cfg, budget_profile=eff_profile)
 
     empty_env: Mapping[str, str] = {}
     session = build_session_envelope(
         runtime=runtime,
         config=cfg,
+        state_dir=state_dir,
+        runtime_menu=runtime_menu,
         env=empty_env,
     )
     router = CapabilityRouter(cfg, secret=b"default-selector-eval", env=empty_env)
@@ -1077,6 +1771,7 @@ def default_selector_for_level(
         task_id="DEFAULT",
         escalate_level=False,
         allow_overcost=False,
+        budget_profile=eff_profile,
     )
     if decision.allowed and decision.selector and decision.resolved_effort:
         return SelectorRecommendation(decision.selector, decision.resolved_effort)
@@ -1090,6 +1785,7 @@ def default_selector_for_level(
         task_id="DEFAULT",
         escalate_level=False,
         allow_overcost=True,
+        budget_profile=eff_profile,
     )
     if overcost_decision.allowed and overcost_decision.selector and overcost_decision.resolved_effort:
         return SelectorRecommendation(overcost_decision.selector, overcost_decision.resolved_effort)
@@ -1114,8 +1810,8 @@ class _EvaluatedCandidate:
 
 class CapabilityRouter:
     """
-    O(1) (< 1 ms) 2D Capability x Effort Router, strict `inherit` guard,
-    mid-session drift gate, and 3-stage cognitive escalation generator.
+    O(1) (< 1 ms) 2D Capability x Effort Router, budget profile enforcer,
+    strict `inherit` guard, mid-session drift gate, and 3-stage escalation generator.
     """
 
     def __init__(
@@ -1143,7 +1839,7 @@ class CapabilityRouter:
         Precedence:
         1. Exact / glob local or env overrides
         2. Direct canonical class names ('economy', 'standard', 'frontier')
-        3. Heuristic family-token lookup (economy -> frontier -> standard)
+        3. Generic structural size/tier fallback tokens (economy -> frontier -> standard)
         4. Default class ('standard')
         """
         if model is None:
@@ -1164,7 +1860,7 @@ class CapabilityRouter:
         if cleaned in MODEL_CLASSES:
             return cleaned
 
-        # 3. Heuristic family-token match
+        # 3. Generic structural size/tier fallback tokens
         tokens = [t for t in _TOKEN_SPLIT_RE.split(cleaned) if t]
         token_set = set(tokens)
         for cls_name in self.config.precedence:
@@ -1459,6 +2155,13 @@ class CapabilityRouter:
 
         return candidates, rejected, saw_unverified_inherit
 
+    def _resolve_budget_profile(self, budget_profile: str | None) -> BudgetProfileSpec:
+        name = normalize_budget_profile(budget_profile or self.config.budget_profile)
+        spec = self.config.budget_profiles.get(name)
+        if spec is not None:
+            return spec
+        return _default_budget_profiles(self.config.levels)[name]
+
     def evaluate_dispatch(
         self,
         task_or_level: TaskSpec | str,
@@ -1469,16 +2172,18 @@ class CapabilityRouter:
         escalate_level: bool = True,
         allow_overcost: bool = False,
         cost_ceiling_override: float | None = None,
+        budget_profile: str | None = None,
         grant_ttl_sec: int | None = None,
         now: dt.datetime | None = None,
         secret: bytes | str | None = None,
     ) -> CapabilityDecision:
         """
-        Evaluate capability floor, cost ceiling, and `inherit` guard in O(1) (< 1 ms).
+        Evaluate capability floor, budget profile, cost ceiling, and `inherit` guard in O(1) (< 1 ms).
 
-        Returns a `CapabilityDecision` with a signed `DispatchGrant` when allowed,
-        or a deterministic blocked decision (`exit_code=2`, `status='blocked_by_capability'`)
-        when capability is insufficient, `inherit` is unverified, or cost exceeds ceiling.
+        Returns a `CapabilityDecision` (alias `DispatchDecision`) with a signed `DispatchGrant`
+        when allowed, or a deterministic blocked decision (`exit_code=2`,
+        `status='blocked_by_capability'`) when capability is insufficient, `inherit` is unverified,
+        or cost / budget profile ceiling is exceeded.
         """
         if isinstance(task_or_level, TaskSpec):
             resolved_task_id = task_id or task_or_level.id
@@ -1488,6 +2193,8 @@ class CapabilityRouter:
             meta_ceiling = task_or_level.metadata.get("cost_ceiling")
             if cost_ceiling_override is None and meta_ceiling is not None:
                 cost_ceiling_override = float(meta_ceiling)
+            if budget_profile is None and task_or_level.metadata.get("budget_profile"):
+                budget_profile = str(task_or_level.metadata["budget_profile"])
         else:
             resolved_task_id = task_id or "UNKNOWN"
             base_level = normalize_capability_level(
@@ -1497,11 +2204,14 @@ class CapabilityRouter:
         effective_level = escalated_level(base_level, attempt) if escalate_level else base_level
         level_spec = self.config.levels[effective_level]
         required_rank = level_spec.rank
-        ceiling = (
-            float(cost_ceiling_override)
-            if cost_ceiling_override is not None
-            else level_spec.cost_ceiling
-        )
+
+        profile_spec = self._resolve_budget_profile(budget_profile)
+        if cost_ceiling_override is not None:
+            ceiling = float(cost_ceiling_override)
+        elif budget_profile is None and effective_level in self.config.local_cost_ceilings:
+            ceiling = float(self.config.local_cost_ceilings[effective_level])
+        else:
+            ceiling = float(profile_spec.cost_ceilings.get(effective_level, level_spec.cost_ceiling))
 
         candidates, rejected, saw_unverified_inherit = self._enumerate_candidates(session)
 
@@ -1512,7 +2222,13 @@ class CapabilityRouter:
         for cand in candidates:
             cand_rank = LEVEL_RANK[cand.max_level]
             if cand_rank >= required_rank:
-                if cand.cost_weight <= ceiling:
+                if cand.model_class in profile_spec.forbid_classes:
+                    sufficient_over_budget.append(cand)
+                    rejected.append(
+                        f"{cand.selector}({cand.model_class}:{cand.effort}): "
+                        f"class {cand.model_class!r} blocked by budget_profile={profile_spec.name!r}"
+                    )
+                elif cand.cost_weight <= ceiling:
                     sufficient_in_budget.append(cand)
                 else:
                     sufficient_over_budget.append(cand)
@@ -1528,16 +2244,21 @@ class CapabilityRouter:
                 if best_insufficient is None or cand_rank > LEVEL_RANK[best_insufficient.max_level]:
                     best_insufficient = cand
 
-        def _sort_key(c: _EvaluatedCandidate) -> tuple[float, int, int, str]:
+        preferred_for_level = profile_spec.preferred_pairs.get(effective_level, ())
+        pref_index = {pair: idx for idx, pair in enumerate(preferred_for_level)}
+
+        def _sort_key(c: _EvaluatedCandidate) -> tuple[int, float, int, int, str]:
+            pair_key = f"{c.model_class}:{c.effort}"
+            pref_rank = pref_index.get(pair_key, len(pref_index)) if profile_spec.prefer_order else 0
             overshoot = LEVEL_RANK[c.max_level] - required_rank
-            return (c.cost_weight, overshoot, 1 if c.is_inherit else 0, c.selector)
+            return (pref_rank, c.cost_weight, overshoot, 1 if c.is_inherit else 0, c.selector)
 
         if sufficient_in_budget:
             winner = min(sufficient_in_budget, key=_sort_key)
             reason = (
                 f"Selected {winner.selector} ({winner.model_class}:{winner.effort}, "
-                f"max={winner.max_level}, cost={winner.cost_weight:g} <= ceiling={ceiling:g}) "
-                f"for {effective_level}."
+                f"max={winner.max_level}, cost={winner.cost_weight:g} <= ceiling={ceiling:g}, "
+                f"budget_profile={profile_spec.name}) for {effective_level}."
             )
             grant = self.issue_grant(
                 task_id=resolved_task_id,
@@ -1570,6 +2291,8 @@ class CapabilityRouter:
                 grant=grant,
                 reason=reason,
                 rejected_candidates=tuple(rejected),
+                budget_profile=profile_spec.name,
+                handshake_recommended=session.handshake_recommended,
             )
 
         if sufficient_over_budget:
@@ -1578,8 +2301,8 @@ class CapabilityRouter:
                 reason = (
                     f"Overcost override enabled: selected {cheapest_over.selector} "
                     f"({cheapest_over.model_class}:{cheapest_over.effort}, "
-                    f"cost={cheapest_over.cost_weight:g} > ceiling={ceiling:g}) "
-                    f"for {effective_level}."
+                    f"cost={cheapest_over.cost_weight:g}, ceiling={ceiling:g}, "
+                    f"budget_profile={profile_spec.name}) for {effective_level}."
                 )
                 grant = self.issue_grant(
                     task_id=resolved_task_id,
@@ -1612,14 +2335,24 @@ class CapabilityRouter:
                     grant=grant,
                     reason=reason,
                     rejected_candidates=tuple(rejected),
+                    budget_profile=profile_spec.name,
+                    handshake_recommended=session.handshake_recommended,
                 )
 
-            reason = (
-                f"Cheapest sufficient dispatch {cheapest_over.selector} "
-                f"({cheapest_over.model_class}:{cheapest_over.effort}, cost={cheapest_over.cost_weight:g}) "
-                f"exceeds {effective_level} cost ceiling ({ceiling:g}). "
-                "Provide a cheaper explicit selector or pass --allow-overcost."
-            )
+            if cheapest_over.model_class in profile_spec.forbid_classes:
+                reason = (
+                    f"Dispatch {cheapest_over.selector} "
+                    f"({cheapest_over.model_class}:{cheapest_over.effort}) is blocked by "
+                    f"budget_profile={profile_spec.name!r} for {effective_level}. "
+                    "Switch budget profile or pass --allow-overcost."
+                )
+            else:
+                reason = (
+                    f"Cheapest sufficient dispatch {cheapest_over.selector} "
+                    f"({cheapest_over.model_class}:{cheapest_over.effort}, cost={cheapest_over.cost_weight:g}) "
+                    f"exceeds {effective_level} cost ceiling ({ceiling:g}, budget_profile={profile_spec.name}). "
+                    "Provide a cheaper explicit selector or pass --allow-overcost."
+                )
             return CapabilityDecision(
                 allowed=False,
                 exit_code=EXIT_BLOCKED,
@@ -1638,6 +2371,8 @@ class CapabilityRouter:
                 grant=None,
                 reason=reason,
                 rejected_candidates=tuple(rejected),
+                budget_profile=profile_spec.name,
+                handshake_recommended=session.handshake_recommended,
             )
 
         if saw_unverified_inherit and not candidates:
@@ -1656,6 +2391,8 @@ class CapabilityRouter:
                 cost_ceiling=ceiling,
                 reason=reason,
                 rejected_candidates=tuple(rejected),
+                budget_profile=profile_spec.name,
+                handshake_recommended=session.handshake_recommended,
             )
 
         max_desc = (
@@ -1678,6 +2415,8 @@ class CapabilityRouter:
             cost_ceiling=ceiling,
             reason=reason,
             rejected_candidates=tuple(rejected),
+            budget_profile=profile_spec.name,
+            handshake_recommended=session.handshake_recommended,
         )
 
     # -- 3-Stage Cognitive Escalation Generator -----------------------------
@@ -1741,7 +2480,375 @@ class CapabilityRouter:
         )
 
 
+# ---------------------------------------------------------------------------
+# Empirical Model Telemetry (Strictly Read-Only, Zero Config Mutation)
+# ---------------------------------------------------------------------------
+
+_CLAIM_EVENTS = frozenset({"task_claimed"})
+_SUCCESS_EVENTS = frozenset({"verify_passed", "task_completed", "task_merged", "task_delivered"})
+_FAILURE_EVENTS = frozenset({"verify_failed", "task_failed", "task_blocked", "timeout_exceeded"})
+_ESCALATION_EVENTS = frozenset({"task_escalated"})
+
+
+def _read_event_records(events_path: str | pathlib.Path | None) -> list[dict[str, Any]]:
+    if events_path is None:
+        return []
+    path = pathlib.Path(events_path)
+    if not path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, Mapping):
+            records.append(dict(obj))
+    return records
+
+
+def _extract_event_type_and_payload(record: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+    raw_type = record.get("event") or record.get("type") or record.get("event_type") or ""
+    event_type = str(raw_type).strip().lower()
+    payload = record.get("payload")
+    if isinstance(payload, Mapping):
+        merged = dict(record)
+        merged.update(payload)
+        return event_type, merged
+    data = record.get("data")
+    if isinstance(data, Mapping):
+        merged = dict(record)
+        merged.update(data)
+        return event_type, merged
+    return event_type, record
+
+
+def _extract_selector_from_payload(payload: Mapping[str, Any]) -> str | None:
+    for key in ("selector", "model", "resolved_model", "backend_model"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in _UNKNOWN_TOKENS:
+            return val.strip()
+    models = payload.get("models")
+    if isinstance(models, Mapping):
+        eco = str(payload.get("ecosystem") or payload.get("runtime") or "").strip()
+        if eco and isinstance(models.get(eco), str) and models[eco].strip():
+            return models[eco].strip()
+        for key, val in models.items():
+            if key != "agnostic" and isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_level_from_payload(payload: Mapping[str, Any]) -> str | None:
+    for key in ("capability", "capability_level", "level", "effective_level", "required_level", "effort"):
+        val = payload.get(key)
+        if val is None or not str(val).strip():
+            continue
+        try:
+            return normalize_capability_level(str(val))
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_class_from_payload(payload: Mapping[str, Any]) -> str | None:
+    for key in ("resolved_class", "model_class", "registered_class"):
+        val = payload.get(key)
+        if val is None or not str(val).strip():
+            continue
+        try:
+            return normalize_model_class(str(val))
+        except ValueError:
+            continue
+    return None
+
+
+def analyze_model_insights(
+    events_path: str | pathlib.Path | None,
+    *,
+    min_samples: int = 3,
+    failure_threshold: float = 0.5,
+    runtime_menu: RuntimeMenu | None = None,
+) -> dict[str, Any]:
+    """
+    Analyze local `events.jsonl` to aggregate success/failure/escalation rates per
+    `(model_or_selector, capability_level)` and surface read-only reclassification
+    proposals when a selector underperforms or consistently requires escalation.
+
+    Strictly read-only: NEVER mutates `capabilities.json`, `local.json`, or `runtime-menu*.json`.
+    """
+    min_n = max(1, int(min_samples))
+    threshold = max(0.0, min(1.0, float(failure_threshold)))
+    records = _read_event_records(events_path)
+
+    menu_classes: dict[str, str] = {}
+    if runtime_menu is not None:
+        for sel in runtime_menu.selectors:
+            if sel.model_class:
+                menu_classes[sel.name] = sel.model_class
+
+    # Track active attempt context per task_id so completion/failure/escalation events
+    # inherit selector, model_class, and capability_level from TASK_CLAIMED when omitted.
+    active_by_task: dict[str, dict[str, Any]] = {}
+    active_by_task_attempt: dict[tuple[str, int], dict[str, Any]] = {}
+    recorded_outcomes: set[tuple[str, int, str]] = set()
+    # Track failed/escalated (selector, level) keys per task_id to attribute post-escalation recovery.
+    escalated_origin_by_task: dict[str, list[tuple[str, str]]] = defaultdict(list)
+
+    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _bucket(selector: str, level: str) -> dict[str, Any]:
+        key = (selector, level)
+        if key not in buckets:
+            buckets[key] = {
+                "model_or_selector": selector,
+                "capability_level": level,
+                "registered_class": menu_classes.get(selector),
+                "successes": 0,
+                "failures": 0,
+                "escalations": 0,
+                "succeeded_after_escalation": 0,
+            }
+        return buckets[key]
+
+    for record in records:
+        ev_type, payload = _extract_event_type_and_payload(record)
+        task_id = str(payload.get("task_id") or "").strip()
+        raw_attempt = payload.get("attempt")
+        attempt = int(raw_attempt) if isinstance(raw_attempt, (int, float, str)) and str(raw_attempt).isdigit() else None
+
+        sel = _extract_selector_from_payload(payload)
+        lvl = _extract_level_from_payload(payload)
+        m_cls = _extract_class_from_payload(payload)
+
+        if ev_type in _CLAIM_EVENTS:
+            if task_id:
+                ctx = {
+                    "selector": sel,
+                    "level": lvl,
+                    "model_class": m_cls,
+                    "attempt": attempt or 1,
+                }
+                active_by_task[task_id] = ctx
+                active_by_task_attempt[(task_id, attempt or 1)] = ctx
+            continue
+
+        # Backfill from prior TASK_CLAIMED context when omitted on outcome/escalation events
+        ctx_hit: dict[str, Any] | None = None
+        if task_id:
+            if attempt is not None and (task_id, attempt) in active_by_task_attempt:
+                ctx_hit = active_by_task_attempt[(task_id, attempt)]
+            elif task_id in active_by_task:
+                ctx_hit = active_by_task[task_id]
+        if ctx_hit is not None:
+            sel = sel or ctx_hit.get("selector")
+            lvl = lvl or ctx_hit.get("level")
+            m_cls = m_cls or ctx_hit.get("model_class")
+            if attempt is None:
+                attempt = ctx_hit.get("attempt")
+
+        if ev_type in _ESCALATION_EVENTS:
+            if sel and lvl:
+                b = _bucket(sel, lvl)
+                b["escalations"] += 1
+                if m_cls and not b["registered_class"]:
+                    b["registered_class"] = m_cls
+                if task_id:
+                    escalated_origin_by_task[task_id].append((sel, lvl))
+            continue
+
+        if ev_type in _SUCCESS_EVENTS:
+            if sel and lvl:
+                if task_id and attempt is not None:
+                    dedup_key = (task_id, attempt, "success")
+                    if dedup_key in recorded_outcomes:
+                        continue
+                    recorded_outcomes.add(dedup_key)
+                b = _bucket(sel, lvl)
+                b["successes"] += 1
+                if m_cls and not b["registered_class"]:
+                    b["registered_class"] = m_cls
+            if task_id and task_id in escalated_origin_by_task:
+                for orig_sel, orig_lvl in escalated_origin_by_task.pop(task_id):
+                    _bucket(orig_sel, orig_lvl)["succeeded_after_escalation"] += 1
+            continue
+
+        if ev_type in _FAILURE_EVENTS:
+            if sel and lvl:
+                if task_id and attempt is not None:
+                    dedup_key = (task_id, attempt, "failure")
+                    if dedup_key in recorded_outcomes:
+                        continue
+                    recorded_outcomes.add(dedup_key)
+                b = _bucket(sel, lvl)
+                b["failures"] += 1
+                if m_cls and not b["registered_class"]:
+                    b["registered_class"] = m_cls
+
+    stats: list[dict[str, Any]] = []
+    recommendations: list[dict[str, Any]] = []
+
+    for (sel, lvl) in sorted(buckets.keys(), key=lambda pair: (pair[0], LEVEL_RANK.get(pair[1], 99))):
+        b = buckets[(sel, lvl)]
+        samples = b["successes"] + b["failures"]
+        success_rate = round(b["successes"] / samples, 4) if samples > 0 else 0.0
+        failure_rate = round(b["failures"] / samples, 4) if samples > 0 else 0.0
+        stat_row = {
+            "model_or_selector": sel,
+            "capability_level": lvl,
+            "registered_class": b["registered_class"],
+            "samples": samples,
+            "successes": b["successes"],
+            "failures": b["failures"],
+            "escalations": b["escalations"],
+            "succeeded_after_escalation": b["succeeded_after_escalation"],
+            "success_rate": success_rate,
+            "failure_rate": failure_rate,
+        }
+        stats.append(stat_row)
+
+        if samples < min_n:
+            continue
+
+        current_cls = b["registered_class"]
+        if failure_rate >= threshold:
+            if current_cls == "frontier":
+                proposed_cls = "economy" if LEVEL_RANK[lvl] <= 3 else "standard"
+            elif current_cls == "standard":
+                proposed_cls = "economy"
+            elif current_cls == "economy":
+                proposed_cls = "economy"
+            else:
+                proposed_cls = "economy" if LEVEL_RANK[lvl] <= 3 else "standard"
+
+            esc_note = ""
+            if b["succeeded_after_escalation"] > 0:
+                esc_note = (
+                    f" ({b['succeeded_after_escalation']} task(s) only succeeded after escalation)"
+                )
+            elif b["escalations"] > 0:
+                esc_note = f" ({b['escalations']} escalation(s) triggered)"
+
+            recommendations.append(
+                {
+                    "kind": "reclassify_downgrade",
+                    "selector": sel,
+                    "capability_level": lvl,
+                    "current_class": current_cls or "unclassified",
+                    "proposed_class": proposed_cls,
+                    "samples": samples,
+                    "failures": b["failures"],
+                    "escalations": b["escalations"],
+                    "succeeded_after_escalation": b["succeeded_after_escalation"],
+                    "failure_rate": failure_rate,
+                    "mutated": False,
+                    "reason": (
+                        f"Selector '{sel}' failed {b['failures']}/{samples} ({failure_rate:.0%}) "
+                        f"at {lvl}{esc_note}; consider reclassifying to '{proposed_cls}' "
+                        f"or limiting it to lower capability levels."
+                    ),
+                }
+            )
+        elif (
+            current_cls == "economy"
+            and LEVEL_RANK[lvl] >= 3
+            and success_rate >= 0.9
+            and b["escalations"] == 0
+        ):
+            recommendations.append(
+                {
+                    "kind": "reclassify_upgrade",
+                    "selector": sel,
+                    "capability_level": lvl,
+                    "current_class": current_cls,
+                    "proposed_class": "standard",
+                    "samples": samples,
+                    "failures": b["failures"],
+                    "escalations": b["escalations"],
+                    "succeeded_after_escalation": b["succeeded_after_escalation"],
+                    "failure_rate": failure_rate,
+                    "mutated": False,
+                    "reason": (
+                        f"Selector '{sel}' succeeded {b['successes']}/{samples} ({success_rate:.0%}) "
+                        f"at {lvl} with 0 escalations; consider promoting to 'standard'."
+                    ),
+                }
+            )
+        elif (
+            current_cls == "standard"
+            and LEVEL_RANK[lvl] == 5
+            and success_rate >= 0.9
+            and b["escalations"] == 0
+        ):
+            recommendations.append(
+                {
+                    "kind": "reclassify_upgrade",
+                    "selector": sel,
+                    "capability_level": lvl,
+                    "current_class": current_cls,
+                    "proposed_class": "frontier",
+                    "samples": samples,
+                    "failures": b["failures"],
+                    "escalations": b["escalations"],
+                    "succeeded_after_escalation": b["succeeded_after_escalation"],
+                    "failure_rate": failure_rate,
+                    "mutated": False,
+                    "reason": (
+                        f"Selector '{sel}' succeeded {b['successes']}/{samples} ({success_rate:.0%}) "
+                        f"at L5 with 0 escalations; consider promoting to 'frontier'."
+                    ),
+                }
+            )
+
+    return {
+        "schema_version": MODEL_INSIGHTS_SCHEMA_VERSION,
+        "events_path": str(events_path) if events_path is not None else "",
+        "events_scanned": len(records),
+        "min_samples": min_n,
+        "mutated": False,
+        "stats": stats,
+        "recommendations": recommendations,
+    }
+
+
+def render_model_insights_text(report: Mapping[str, Any]) -> str:
+    """Render an `analyze_model_insights` report as concise human-readable text."""
+    lines: list[str] = [
+        f"Model Telemetry Insights (events scanned: {report.get('events_scanned', 0)}, "
+        f"min_samples: {report.get('min_samples', 3)})"
+    ]
+    stats = report.get("stats") or []
+    if not stats:
+        lines.append("No selector outcome telemetry recorded yet.")
+        return "\n".join(lines)
+
+    for row in stats:
+        cls_label = f" [{row['registered_class']}]" if row.get("registered_class") else ""
+        lines.append(
+            f"- {row['model_or_selector']}{cls_label} @ {row['capability_level']}: "
+            f"{row['successes']}/{row['samples']} ok ({row['success_rate']:.0%}), "
+            f"{row['failures']} fail, {row['escalations']} escalations"
+        )
+
+    recs = report.get("recommendations") or []
+    if recs:
+        lines.append("Reclassification Recommendations (read-only; config not modified):")
+        for rec in recs:
+            lines.append(f"  * [{rec['kind']}] {rec['reason']}")
+    else:
+        lines.append("No reclassification recommendations at current thresholds.")
+    return "\n".join(lines)
+
+
 __all__ = [
+    "BUDGET_PROFILES",
     "CAPABILITY_LEVELS",
     "CODE_CAPABILITY_INSUFFICIENT",
     "CODE_COST_CEILING_EXCEEDED",
@@ -1752,19 +2859,23 @@ __all__ = [
     "CODE_INHERIT_UNVERIFIED",
     "CODE_OK",
     "CODE_SESSION_DRIFT_DETECTED",
+    "BudgetProfileSpec",
     "CapabilityConfig",
     "CapabilityConfigError",
     "CapabilityDecision",
     "CapabilityGateError",
     "CapabilityRouter",
+    "DEFAULT_BUDGET_PROFILE",
     "DEFAULT_CONFIG_PATH",
     "DEFAULT_GRANT_TTL_SEC",
     "DEFAULT_LEGACY_ALIASES",
     "DEFAULT_LOCAL_PATH",
     "DEFAULT_RUNTIME_SELECTORS",
+    "DispatchDecision",
     "EFFORT_LEVELS",
     "EXIT_BLOCKED",
     "EXIT_OK",
+    "EnvSessionIntrospector",
     "EscalationPlan",
     "EscalationStageSpec",
     "GrantVerificationResult",
@@ -1772,22 +2883,41 @@ __all__ = [
     "LevelSpec",
     "MAX_GRANT_TTL_SEC",
     "MODEL_CLASSES",
+    "MODEL_INSIGHTS_SCHEMA_VERSION",
     "MatrixCell",
     "RANK_TO_LEVEL",
+    "RUNTIME_MENU_SCHEMA_VERSION",
+    "RuntimeMenu",
+    "RuntimeMenuSelector",
     "STATUS_BLOCKED_BY_CAPABILITY",
     "STATUS_READY",
     "SelectorRecommendation",
     "SelectorSpec",
     "SessionEnvelope",
+    "SessionIntrospectionResult",
+    "SessionIntrospector",
+    "TranscriptSessionIntrospector",
+    "analyze_model_insights",
     "build_session_envelope",
     "default_selector_for_level",
     "default_selectors_for_runtime",
     "discover_transcript_path",
     "escalated_level",
+    "introspect_session",
     "introspect_transcript_model",
+    "list_introspectors",
     "load_capability_config",
+    "load_runtime_menu",
+    "normalize_budget_profile",
     "normalize_capability_level",
     "normalize_effort",
     "normalize_model_class",
     "parse_session_spec",
+    "register_introspector",
+    "register_runtime_menu",
+    "render_model_insights_text",
+    "reset_introspectors",
+    "runtime_menu_path",
+    "runtime_menu_to_selectors",
+    "unregister_introspector",
 ]
