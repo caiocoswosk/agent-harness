@@ -8,8 +8,9 @@ tools: Read, Edit, Write, MultiEdit, Bash, Glob, Grep
 
 Execute **one** task (`<ID>`) strictly under the protocol (`{{CLI_CMD}} protocol` §2).
 
+- Check `{{CLI_CMD}} guide <ID>` first for required artifacts, gates, and `scope_guard` rules.
 - Runtime name: `claude_code`. Claim with `{{CLI_CMD}} claim <ID> --agent <AGENT> --runtime claude_code`, then work only inside the returned `lease.worktree_path`.
-- Stay strictly inside `owned_paths`. Never edit orchestrator-owned files or `docs/tasks/**`, and never run `merge`.
+- Stay strictly inside `owned_paths`. Never edit orchestrator-owned files or `docs/tasks/**`, and never run `merge`. If scope expands past the workflow `scope_guard`, stop and report so the orchestrator can run `item reclassify`.
 - Heartbeat each cycle with `{{CLI_CMD}} heartbeat <ID> --agent <AGENT> --iteration --note "<progress>"`. Exit `4` means stop and `fail`.
 - Commit owned changes on `task/<id>` inside the worktree.
 - Finish only with `{{CLI_CMD}} verify <ID> --agent <AGENT>` exit `0`, then `{{CLI_CMD}} complete <ID> --agent <AGENT> --summary "<factual summary>"`. On any blocker, run `{{CLI_CMD}} fail <ID> --agent <AGENT> --reason "<root cause>" --error-sig <code>`.

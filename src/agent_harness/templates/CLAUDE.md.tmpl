@@ -11,7 +11,11 @@
 ## Commands
 
 - `/project:orchestrate` — dispatch the next ready wave (`.claude/commands/orchestrate.md`).
-- `/project:intake` — register a new request as a task (`.claude/commands/intake.md`).
-- `/project:status` — show live harness state (`.claude/commands/status.md`).
+- `/project:intake` — register a new request as a task or work item (`.claude/commands/intake.md`).
+- `/project:status` — show live harness state and diagnostics (`.claude/commands/status.md`).
+- `{{CLI_CMD}} guide <ID>` — render the live brief (stage/task, required artifacts, gates, scope-guard checklist, next command).
+- `{{CLI_CMD}} inspect` and `{{CLI_CMD}} doctor` — inspect repo layout and run read-only health diagnostics.
+
+Respect workflow `scope_guard` boundaries; if scope expands, run `{{CLI_CMD}} item reclassify <ITEM_ID> --to <workflow> --reason "<why>"` instead of silently expanding scope.
 
 Model selection comes from the per-runtime selector returned by `{{CLI_CMD}} next --runtime claude_code --json`. Never hardcode a model SKU.

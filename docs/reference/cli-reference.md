@@ -99,6 +99,24 @@ Read-only repository scan reporting Git age (`greenfield` vs. `brownfield`), det
 agent-harness inspect [--json]
 ```
 
+### `setup`
+
+Two-phase repository setup: Phase 1 runs `inspect_repository()` read-only; Phase 2 applies storage profile, governance enforcement, human approval mode, workflow preset, explicit delivery strategy, and verification mode, previews the compiled Mermaid flowchart, and writes `WORKFLOW.md` (`<docs_dir>/WORKFLOW.md` in non-stealth profiles, `<harness_home>/WORKFLOW.md` in stealth profiles so `git status` remains clean). Never silently hides delivery or verification defaults.
+
+```bash
+agent-harness setup [OPTIONS]
+```
+
+- `--profile <profile>`: Storage profile (`in-repo-tracked`, `in-repo-hidden`, `in-repo-untracked`, `external-docs`, `external-home`; default: inspection recommendation).
+- `--preset <name>`: Workflow preset (`minimal`, `dev-standard`, `product-full`, `hybrid-research`; default: `dev-standard`).
+- `--enforcement <mode>`: Governance enforcement (`advisory`, `scoped`, `strict`; default: inspection recommendation).
+- `--approval-mode <mode>`: Human approval mode (`chat_or_cli` or `cli_only`; default: `chat_or_cli`).
+- `--delivery <strategy>`: Explicit delivery strategy (`local-merge`, `pull-request`, `branch-only`).
+- `--verification <mode>`: Explicit verification mode (`local`, `ci`, `hybrid`).
+- `--reconfigure`: Reconfigure existing configuration, evolve the active workflow version, and regenerate `WORKFLOW.md`.
+- `--non-interactive`: Run non-interactively without prompting `stdin`.
+- `--json`: Output structured JSON setup report including Phase 1 inspection, Phase 2 explicit choices, `workflow_md_path`, and `mermaid_preview`.
+
 ### `doctor`
 
 Run read-only live diagnostics across runtime/model detection, storage profile and stealth leak checks (`git status --porcelain`), runtime hook JSON & `SKILL.md` syntax, pre-commit hook permissions & `sh -n` syntax, governance validity, worktrees, HMAC secret permissions (`0600`), and optional `gh`/`glab` CLI availability.
@@ -147,6 +165,152 @@ Point `git config core.hooksPath` to `.githooks` (idempotent).
 
 ```bash
 agent-harness install-hooks
+```
+
+---
+
+## Workflow, Work Item & Dynamic Guide Commands
+
+### `workflow`
+
+Manage declarative versioned workflows (`<harness_home>/workflows/<id>.json` with immutable snapshots in `history/`), Mermaid diagrams, and read-only workflow insights.
+
+#### `workflow list`
+
+List all registered workflows (with active version, stage IDs, and available historical versions) alongside bundled presets.
+
+```bash
+agent-harness workflow list [--json]
+```
+
+#### `workflow show`
+
+Show a workflow definition (active version or an immutable historical snapshot).
+
+```bash
+agent-harness workflow show <workflow_id> [--version <N>] [--json]
+```
+
+#### `workflow add`
+
+Register a new workflow from a bundled preset (`minimal`, `dev-standard`, `product-full`, `hybrid-research`) or a JSON file.
+
+```bash
+agent-harness workflow add <workflow_id> [--preset <name> | --from-file <path>] [--overwrite] [--json]
+```
+
+#### `workflow edit`
+
+Evolve an existing workflow definition, automatically bumping its version (`vN -> vN+1`) while preserving immutable history snapshots.
+
+```bash
+agent-harness workflow edit <workflow_id> [OPTIONS]
+```
+
+- `--add-stage <id>`: Stage ID to insert (paired with `--name`, `--actor`, `--mode`, `--capability`, `--after`, `--before`, `--optional`, `--artifact`, `--gate`, `--on-reject`).
+- `--remove-stage <id>`: Stage ID to remove cleanly.
+- `--set-delivery <strategy|json>`: Update delivery strategy (`local-merge`, `pull-request`, `branch-only`, or JSON object; optional `--merge-owner`, `--dependent-policy`, `--stage`).
+- `--set-verification <mode|json>`: Update verification mode (`local`, `ci`, `hybrid`, or JSON object; optional `--stage`).
+- `--description <text>`: Update workflow description.
+- `--from-file <path>`: Replace workflow definition from a JSON file (version auto-bumped).
+- `--json`: Output structured JSON result including any active items still on prior versions.
+
+#### `workflow migrate`
+
+Apply a version evolution policy to active work items bound to an earlier version of `<workflow_id>`.
+
+```bash
+agent-harness workflow migrate <workflow_id> --to-version <N> [--policy grandfather|migrate] [--map old=new ...] [--include-earlier skip|run] [--json]
+```
+
+- `--to-version <N>` (required): Target workflow version.
+- `--policy <grandfather|migrate>`: Strategy A (`grandfather`, default) keeps active items on their birth version; Strategy B (`migrate`) moves active items to version `N`.
+- `--map <old=new>` (repeatable): Explicit stage mapping for removed or renamed stages.
+- `--include-earlier <skip|run>`: Mark newly inserted earlier stages `grandfathered_skipped` (`skip`, default) or run them retroactively (`run`).
+- `--json`: Output structured JSON migration report.
+
+#### `workflow diagram`
+
+Compile a workflow into a Mermaid `flowchart TD` diagram or full `WORKFLOW.md` document, optionally overlaid with live work-item stage statuses (`:::done`, `:::active`, `:::blocked`, `:::skipped`, `:::pending`).
+
+```bash
+agent-harness workflow diagram [<workflow_id>] [--item <ITEM_ID>] [--version <N>] [--live] [--markdown] [--out <path>]
+```
+
+#### `workflow insights`
+
+Analyze local `events.jsonl` logs and work items read-only (never mutates workflows) to surface data-backed suggestions (`skipped_stage`, `recurring_reclassification`, `emerging_pattern`).
+
+```bash
+agent-harness workflow insights [--min-occurrences <N>] [--json]
+```
+
+### `item`
+
+Manage optional Level 1 tracked work items (`<state_dir>/items/<ITEM_ID>.json`) across declarative workflow stages.
+
+#### `item start`
+
+Start a Level 1 work item on an explicit workflow (`--workflow`) or auto-classified workflow (`--auto`).
+
+```bash
+agent-harness item start --title <title> [--workflow <id> | --auto] [--request <text>] [--id <ITEM_ID>] [--actor <actor>] [--json]
+```
+
+#### `item show`
+
+Show detailed state, stage progress, approvals, attestations, and next command for `<item_id>`.
+
+```bash
+agent-harness item show <item_id> [--json]
+```
+
+#### `item list`
+
+List all Level 1 work items stored in `<state_dir>/items/`.
+
+```bash
+agent-harness item list [--json]
+```
+
+#### `item advance`
+
+Evaluate all gates and required artifacts for the current stage and advance `<item_id>` to the next stage (or skip an optional stage with `--skip`).
+
+```bash
+agent-harness item advance <item_id> [--actor <actor>] [--skip] [--skip-reason <text>] [--attest <uri>=<summary> ...] [--json]
+```
+
+#### `item approve`
+
+Record human approval for `<item_id>`'s current stage, strictly enforcing `human_approval.mode` from `config.json` and stage gates (`cli_only` rejects `--via chat` with exit `2`).
+
+```bash
+agent-harness item approve <item_id> [--via cli|chat] [--actor <actor>] [--note <text>] [--json]
+```
+
+#### `item reject`
+
+Reject `<item_id>`'s current stage, rolling back to `stage.on_reject` when configured or marking the stage `blocked`.
+
+```bash
+agent-harness item reject <item_id> --reason <text> [--actor <actor>] [--json]
+```
+
+#### `item reclassify`
+
+Reclassify `<item_id>` to another workflow (`--to <workflow_id>`), preserving completed stages, history, attestations, and linked tasks while inserting any missing earlier stages from the target workflow.
+
+```bash
+agent-harness item reclassify <item_id> --to <workflow_id> --reason <text> [--actor <actor>] [--json]
+```
+
+### `guide`
+
+Render a concise, dynamic execution brief for an AI agent working on either a Level 1 `WorkItem` (`I01`, `F01`, etc.) or a Level 2 `Task` (`T01`, etc.), detailing the current stage/task, required artifacts, active gates, `scope_guard` checklist, and exact next command.
+
+```bash
+agent-harness guide <id> [--json]
 ```
 
 ---

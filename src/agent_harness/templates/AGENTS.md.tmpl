@@ -11,6 +11,9 @@
 ## 2. Core Commands
 
 ```bash
+{{CLI_CMD}} inspect                         # read-only repo inspection
+{{CLI_CMD}} doctor                          # live environment & stealth diagnostics
+{{CLI_CMD}} guide <ID>                      # dynamic brief for a WorkItem or Task
 {{CLI_CMD}} add-task ...                    # register a request (PROTOCOL §0)
 {{CLI_CMD}} reap-stale                      # release stale leases
 {{CLI_CMD}} next --runtime <RUNTIME> --json # ready wave and selectors
@@ -20,7 +23,7 @@
 {{CLI_CMD}} audit
 ```
 
-`--runtime` accepts any name (`--ecosystem` is an alias). Headless runners use `run-task`, `run-wave`, and `reserve-wave`; long commands use `exec`.
+`--runtime` accepts any name (`--ecosystem` is an alias). Optional Level 1 workflows use `item start --auto`, `item advance`, `item approve`, `item reclassify`, and `workflow diagram --live`. Headless runners use `run-task`, `run-wave`, and `reserve-wave`; long commands use `exec`.
 
 ## 3. Model Selection
 
@@ -32,3 +35,4 @@ Tasks declare a capability level (`L1`–`L5`), never a hardcoded vendor model n
 2. **Verification:** only `verify` exit `0` followed by `complete` finishes a task. Prose is never proof.
 3. **Merge only via harness:** task branches reach `{{PROTECTED_BRANCH}}` only through `{{CLI_CMD}} merge <ID>`, which writes Git trailers and updates `docs/tasks/<ID>.md` atomically.
 4. **Audit:** `{{CLI_CMD}} audit` flags direct guarded commits, unmapped merges, and done tasks without a valid receipt.
+5. **Workflow Scope Guard & Reclassification:** consult `{{CLI_CMD}} guide <ID>` before acting. Never silently exceed a workflow's `scope_guard`; reclassify explicitly via `{{CLI_CMD}} item reclassify <ITEM_ID> --to <workflow> --reason "<why>"` when scope expands.
