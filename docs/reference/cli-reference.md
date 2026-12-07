@@ -295,7 +295,7 @@ agent-harness run-wave [--runtime <name>] [--agent <id>] [--max <n>] [--ttl <sec
 
 ### `claim`
 
-Atomically acquire a lease on `<task_id>`, enforce ownership & capability gates, and provision `.worktrees/<ID>` (or `ownership_lock` mode with `--no-worktree`).
+Atomically acquire a lease on `<task_id>`, enforce ownership & capability gates, and provision `.worktrees/<ID>` using the adaptive worktree engine (full checkout on small repos, automatic `sparse-worktree` + `GIT_LFS_SKIP_SMUDGE=1` on large or Git LFS repos, plus lockfile-hash dependency isolation and shared caches), or `ownership_lock` mode with `--no-worktree`.
 
 ```bash
 agent-harness claim <task_id> --agent <id> [OPTIONS]
@@ -308,6 +308,37 @@ agent-harness claim <task_id> --agent <id> [OPTIONS]
 - `--grant <grant>`: Signed `DispatchGrant` (JSON, file path, or `grant_id`).
 - `--worktree` / `--no-worktree`: Require a Git worktree or force in-place ownership lock.
 - `--offline`: Skip remote `git fetch`/`push` during lease synchronization.
+
+### `worktree`
+
+Manage isolated task worktrees provisioned by the adaptive isolation engine.
+
+#### `worktree include`
+
+Materialize an additional relative directory (or file's parent cone directory) read-only inside `<task_id>`'s active sparse worktree via `git sparse-checkout add` with `GIT_LFS_SKIP_SMUDGE=1`. Never loosens `owned_paths` write enforcement.
+
+```bash
+agent-harness worktree include <task_id> <path> [--json]
+```
+
+- `<task_id>`: Task ID owning the active worktree.
+- `<path>`: Relative directory or file path to materialize read-only.
+- `--json`: Output structured JSON result (`ok`, `task_id`, `worktree_path`, `requested_path`, `added_path`, `sparse_enabled`, `already_full`, `sparse_paths`).
+
+### `deps`
+
+Manage immutable lockfile-hash dependency snapshots under `<state_dir>/deps/`.
+
+#### `deps gc`
+
+Garbage-collect unused lockfile-hash dependency snapshots, retaining any snapshot referenced by an active Git worktree or matching the current `HEAD` lockfile hash.
+
+```bash
+agent-harness deps gc [--dry-run] [--json]
+```
+
+- `--dry-run`: Preview snapshots that would be removed and bytes that would be freed without deleting anything.
+- `--json`: Output structured JSON report (`deps_dir`, `dry_run`, `kept`, `removed`, `kept_count`, `removed_count`, `freed_bytes`).
 
 ### `heartbeat`
 
