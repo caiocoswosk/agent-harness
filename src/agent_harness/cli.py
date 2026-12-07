@@ -1232,22 +1232,76 @@ def resolve_worktree_path(root: pathlib.Path, worktree_rel: str) -> pathlib.Path
     return (base / worktree_rel).resolve()
 
 
-def create_git_worktree(
+def _read_worktree_provision_overrides(root: pathlib.Path) -> dict[str, Any]:
+    """Read optional adaptive worktree settings from `local.json` (repo or stealth `harness_home`)."""
+    cfg_path = _local_config_path(root)
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    wt_cfg = raw.get("worktree") if isinstance(raw.get("worktree"), dict) else {}
+    overrides: dict[str, Any] = {}
+    mode = raw.get("worktree_mode") or wt_cfg.get("mode")
+    if isinstance(mode, str) and mode.strip():
+        overrides["worktree_mode"] = mode.strip().lower()
+    file_thr = raw.get("sparse_file_threshold")
+    if file_thr is None:
+        file_thr = wt_cfg.get("file_threshold")
+    if isinstance(file_thr, (int, float)) and not isinstance(file_thr, bool):
+        overrides["file_threshold"] = int(file_thr)
+    size_thr = raw.get("sparse_size_mb_threshold")
+    if size_thr is None:
+        size_thr = wt_cfg.get("size_mb_threshold")
+    if isinstance(size_thr, (int, float)) and not isinstance(size_thr, bool):
+        overrides["size_mb_threshold"] = float(size_thr)
+    snap_deps = raw.get("snapshot_deps", wt_cfg.get("snapshot_deps"))
+    if isinstance(snap_deps, bool):
+        overrides["snapshot_deps"] = snap_deps
+    return overrides
+
+
+def _provision_git_worktree(
     root: pathlib.Path,
     task_id: str,
     owned_paths: list[str] | tuple[str, ...] = (),
-) -> tuple[str, str]:
-    """Provision a fast worktree preserving prior `task/<id>` commits and symlinking `node_modules` when safe."""
+    readonly_paths: list[str] | tuple[str, ...] = (),
+) -> runner_core.WorktreeInfo:
+    """Provision an adaptive worktree (full or sparse + dependency isolation) preserving `task/<id>` commits."""
     wt_root = main_checkout_root(root) if _git_repo(root) else root
     wt_dir = _worktrees_dir(root)
-    spec = TaskSpec(id=task_id, title=task_id, owned_paths=tuple(owned_paths))
-    info = runner_core.provision_worktree(
+    spec = TaskSpec(
+        id=task_id,
+        title=task_id,
+        owned_paths=tuple(owned_paths),
+        readonly_paths=tuple(readonly_paths),
+    )
+    overrides = _read_worktree_provision_overrides(root)
+    return runner_core.provision_worktree(
         wt_root,
         spec,
         base_ref="HEAD",
         worktrees_dir=wt_dir,
         preserve_branch=True,
+        state_dir=state_dir(root),
+        worktree_mode=overrides.get("worktree_mode"),
+        file_threshold=overrides.get("file_threshold"),
+        size_mb_threshold=overrides.get("size_mb_threshold"),
+        snapshot_deps=bool(overrides.get("snapshot_deps", False)),
     )
+
+
+def create_git_worktree(
+    root: pathlib.Path,
+    task_id: str,
+    owned_paths: list[str] | tuple[str, ...] = (),
+    readonly_paths: list[str] | tuple[str, ...] = (),
+) -> tuple[str, str]:
+    """Provision an adaptive worktree preserving prior `task/<id>` commits and dependency isolation."""
+    info = _provision_git_worktree(root, task_id, owned_paths=owned_paths, readonly_paths=readonly_paths)
     return info.relative_path, info.branch
 
 
@@ -1792,15 +1846,36 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
         wt_rel: str | None = None
         branch: str | None = None
+        wt_info: runner_core.WorktreeInfo | None = None
         if use_worktree:
             try:
-                wt_rel, branch = create_git_worktree(root, tid, owned_paths=task["owned_paths"])
+                wt_info = _provision_git_worktree(
+                    root,
+                    tid,
+                    owned_paths=task["owned_paths"],
+                    readonly_paths=task.get("readonly_paths", ()),
+                )
+                wt_rel, branch = wt_info.relative_path, wt_info.branch
             except Exception as exc:
                 if coord is not None:
                     with contextlib.suppress(Exception):
                         coord.release(tid, args.agent, status=TaskStatus.FAILED, reason=str(exc), preserve_work=True)
+                if isinstance(exc, (runner_core.WorktreeError, ValueError)):
+                    print(f"Worktree provisioning failed for {tid}: {exc}", file=sys.stderr)
+                    return 2
                 raise
-            append_event(root, "WORKTREE_CREATED", {"task_id": tid, "agent_id": args.agent, "worktree": wt_rel, "branch": branch}, now=now)
+            wt_event: dict[str, Any] = {
+                "task_id": tid,
+                "agent_id": args.agent,
+                "worktree": wt_rel,
+                "branch": branch,
+                "worktree_mode": wt_info.worktree_mode,
+            }
+            if wt_info.sparse_paths:
+                wt_event["sparse_paths"] = list(wt_info.sparse_paths)
+            if wt_info.dep_isolation:
+                wt_event["dep_isolation"] = dict(wt_info.dep_isolation)
+            append_event(root, "WORKTREE_CREATED", wt_event, now=now)
 
         ts["status"] = "in_progress"
         ts["iterations"] = 0
@@ -1819,6 +1894,10 @@ def cmd_claim(args: argparse.Namespace) -> int:
             "owned_paths": list(task["owned_paths"]),
             "exclusive_resources": list(task_resources),
         }
+        if wt_info is not None:
+            lease_doc["worktree_mode"] = wt_info.worktree_mode
+            if wt_info.sparse_paths:
+                lease_doc["sparse_paths"] = list(wt_info.sparse_paths)
         if verified_grant is not None:
             lease_doc["capability"] = verified_grant.required_level
             lease_doc["selector"] = verified_grant.selector
@@ -1840,6 +1919,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
                 "capability": ts.get("current_capability"),
                 "models": ts["current_models"],
                 "worktree": wt_rel,
+                **({"worktree_mode": wt_info.worktree_mode} if wt_info else {}),
                 **({"grant_id": verified_grant.grant_id, "selector": verified_grant.selector} if verified_grant else {}),
             },
             now=now,
@@ -1852,6 +1932,16 @@ def cmd_claim(args: argparse.Namespace) -> int:
         "lease": ts["lease"],
         "models": ts["current_models"],
     }
+    if wt_info is not None:
+        out["worktree"] = {
+            "path": wt_info.relative_path,
+            "branch": wt_info.branch,
+            "mode": wt_info.worktree_mode,
+            "sparse_paths": list(wt_info.sparse_paths),
+            "dep_isolation": dict(wt_info.dep_isolation),
+            "dep_snapshots": dict(wt_info.dep_snapshots),
+            "cache_env": dict(wt_info.cache_env),
+        }
     if verified_grant is not None:
         out["grant"] = verified_grant.to_dict()
     if cap_decision is not None:
@@ -4083,6 +4173,155 @@ def cmd_storage(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_worktree_include(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    tid = args.task_id
+
+    with harness_lock(root):
+        try:
+            state, tasks_doc, _ = load_or_init_state(root, now=now)
+        except FileNotFoundError as exc:
+            print(f"worktree include error: {exc}", file=sys.stderr)
+            return 1
+
+        tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
+        if tid not in tasks_by_id:
+            print(f"Unknown task: {tid}", file=sys.stderr)
+            return 1
+
+        ts = state["tasks"].get(tid, {})
+        lease = ts.get("lease") if isinstance(ts.get("lease"), dict) else None
+        wt_rel: str | None = None
+        if lease is not None:
+            if lease.get("no_worktree") or not lease.get("worktree_path"):
+                print(f"Task {tid} does not have an active worktree (claimed with --no-worktree).", file=sys.stderr)
+                return 1
+            wt_rel = str(lease["worktree_path"])
+        else:
+            default_rel = str(pathlib.Path(_worktrees_dir(root)) / tid)
+            candidate = resolve_worktree_path(root, default_rel)
+            if candidate.is_dir():
+                wt_rel = default_rel
+            else:
+                print(f"Task {tid} does not have an active worktree directory ({candidate}).", file=sys.stderr)
+                return 1
+
+        wt_dir = resolve_worktree_path(root, wt_rel)
+        if not wt_dir.is_dir():
+            print(f"Worktree directory for task {tid} does not exist: {wt_dir}", file=sys.stderr)
+            return 1
+
+        try:
+            result = runner_core.expand_worktree_readonly(wt_dir, args.path)
+        except (runner_core.WorktreeError, HarnessError, ValueError) as exc:
+            print(f"worktree include error: {exc}", file=sys.stderr)
+            return 1
+
+        if lease is not None and result.get("sparse_enabled"):
+            lease["sparse_paths"] = list(result.get("sparse_paths", []))
+            persist_state(root, state, tasks_doc, now=now)
+
+        append_event(
+            root,
+            "WORKTREE_INCLUDED",
+            {
+                "task_id": tid,
+                "worktree": wt_rel,
+                "requested_path": result["requested_path"],
+                "added_path": result["added_path"],
+                "sparse_enabled": result["sparse_enabled"],
+                "sparse_paths": list(result.get("sparse_paths", [])),
+            },
+            now=now,
+        )
+
+    payload = {"ok": True, "task_id": tid, **result}
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        if result.get("already_full"):
+            print(
+                f"Worktree for {tid} ({wt_dir}) is already a full checkout; "
+                f"'{result['requested_path']}' is already available read-only."
+            )
+        else:
+            added = result.get("added_path") or result["requested_path"]
+            print(f"Included read-only path '{added}' in sparse worktree for {tid} ({wt_dir}).")
+            if result.get("sparse_paths"):
+                print(f"Active sparse paths: {', '.join(result['sparse_paths'])}")
+            print("Note: owned_paths write boundaries remain strictly enforced.")
+    return 0
+
+
+def cmd_worktree(args: argparse.Namespace) -> int:
+    if args.worktree_command == "include":
+        return cmd_worktree_include(args)
+    print(f"Unknown worktree subcommand: {args.worktree_command}", file=sys.stderr)
+    return 1
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024.0:.1f} KiB"
+    return f"{num_bytes / (1024.0 * 1024.0):.2f} MiB"
+
+
+def cmd_deps_gc(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    wt_root = main_checkout_root(root) if _git_repo(root) else root
+    sdir = state_dir(root)
+
+    try:
+        result = runner_core.gc_dep_snapshots(wt_root, state_dir=sdir, dry_run=bool(args.dry_run))
+    except (HarnessError, OSError, ValueError) as exc:
+        print(f"deps gc error: {exc}", file=sys.stderr)
+        return 1
+
+    if not args.dry_run and result.get("removed_count", 0) > 0:
+        with contextlib.suppress(OSError):
+            append_event(
+                root,
+                "DEPS_SNAPSHOTS_GC",
+                {
+                    "deps_dir": result["deps_dir"],
+                    "kept_count": result["kept_count"],
+                    "removed_count": result["removed_count"],
+                    "freed_bytes": result["freed_bytes"],
+                    "removed": [entry["name"] for entry in result["removed"]],
+                },
+                now=now,
+            )
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        prefix = "[dry-run] " if result["dry_run"] else ""
+        action = "Would remove" if result["dry_run"] else "Removed"
+        lines = [
+            f"{prefix}Dependency snapshot GC ({result['deps_dir']}):",
+            f"  Kept:    {result['kept_count']} snapshot(s)",
+            f"  {action}: {result['removed_count']} snapshot(s) ({_format_bytes(result['freed_bytes'])})",
+        ]
+        for entry in result["kept"]:
+            reasons = ", ".join(entry.get("reasons", []))
+            lines.append(f"  [keep]   {entry['name']} ({reasons})")
+        for entry in result["removed"]:
+            lines.append(f"  [remove] {entry['name']} ({_format_bytes(int(entry.get('size_bytes', 0)))})")
+        print("\n".join(lines))
+    return 0
+
+
+def cmd_deps(args: argparse.Namespace) -> int:
+    if args.deps_command == "gc":
+        return cmd_deps_gc(args)
+    print(f"Unknown deps subcommand: {args.deps_command}", file=sys.stderr)
+    return 1
+
+
 def cmd_install_runtime_hooks(args: argparse.Namespace) -> int:
     from agent_harness.bootstrap import install_runtime_hooks
 
@@ -4182,6 +4421,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_st_migrate.add_argument("--no-include-docs", dest="include_docs", action="store_false",
                               help="Exclude docs directory from migration")
     p_st_migrate.add_argument("--dry-run", action="store_true", help="Preview migration plan without modifying disk")
+
+    p_wt = sub.add_parser("worktree", help="Manage isolated task worktrees")
+    wt_sub = p_wt.add_subparsers(dest="worktree_command", required=True)
+    p_wt_inc = wt_sub.add_parser(
+        "include",
+        help="Materialize an extra path read-only inside a task's sparse worktree (owned_paths unchanged)",
+    )
+    p_wt_inc.add_argument("task_id", help="Task ID owning the active worktree")
+    p_wt_inc.add_argument("path", help="Relative directory or file path to materialize read-only")
+    p_wt_inc.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_deps = sub.add_parser("deps", help="Manage immutable lockfile-hash dependency snapshots")
+    deps_sub = p_deps.add_subparsers(dest="deps_command", required=True)
+    p_deps_gc = deps_sub.add_parser(
+        "gc",
+        help="Garbage-collect unused lockfile-hash dependency snapshots under <state_dir>/deps/",
+    )
+    p_deps_gc.add_argument("--dry-run", action="store_true", help="Preview snapshots to remove without deleting them")
+    p_deps_gc.add_argument("--json", action="store_true", help="Output structured JSON report")
 
     p_rh = sub.add_parser("install-runtime-hooks", help="Idempotently install Claude Code and Antigravity SessionStart hooks")
     p_rh.add_argument("--global", dest="global_install", action="store_true",
@@ -4344,6 +4602,8 @@ def main(argv: list[str] | None = None) -> int:
         "inspect": cmd_inspect,
         "doctor": cmd_doctor,
         "storage": cmd_storage,
+        "worktree": cmd_worktree,
+        "deps": cmd_deps,
         "install-runtime-hooks": cmd_install_runtime_hooks,
         "hook": cmd_hook,
         "protocol": cmd_protocol,
