@@ -1,0 +1,118 @@
+{
+  "schema_version": 2,
+  "workflow_id": "dev-standard",
+  "version": 1,
+  "description": "Standard software engineering and bugfix workflow with scope guard protection, isolated implementation, explicit local verification, and pull-request delivery.",
+  "applies_to": [
+    "bugfix",
+    "hotfix",
+    "refactor",
+    "maintenance",
+    "dev"
+  ],
+  "scope_guard": {
+    "description": "Contained fix or engineering maintenance without breaking public API contracts, database schema redesign, or UX flow overhaul.",
+    "forbid_categories": [
+      "breaking_api_change",
+      "ux_flow_change",
+      "new_schema_entity"
+    ],
+    "watched_paths": [
+      "openapi.yaml",
+      "schema/**",
+      "migrations/**",
+      "src/api/public/**"
+    ],
+    "promote_to": "product-full",
+    "policy": "recommend_or_announce"
+  },
+  "stages": [
+    {
+      "id": "triage",
+      "name": "Triage & Scope Check",
+      "actor": "orchestrator",
+      "capability": "L2",
+      "description": "Reproduce the issue, confirm scope stays within guard boundaries, and draft a concise fix plan.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/plans/{{id}}.md"
+      ],
+      "gates": [
+        {
+          "type": "plan_exists",
+          "uri": "file://{{docs_dir}}/plans/{{id}}.md"
+        }
+      ],
+      "next": "plan_tasks"
+    },
+    {
+      "id": "plan_tasks",
+      "name": "Decompose Tasks",
+      "actor": "orchestrator",
+      "capability": "L2",
+      "description": "Register bounded tasks with disjoint owned paths and regression test commands.",
+      "gates": [
+        {
+          "type": "tasks_registered_and_valid"
+        }
+      ],
+      "next": "implement"
+    },
+    {
+      "id": "implement",
+      "name": "Implement in Isolated Worktree",
+      "actor": "worker",
+      "mode": "isolated_worktree",
+      "capability": "L3",
+      "description": "Apply the fix and regression tests strictly inside owned paths.",
+      "gates": [
+        {
+          "type": "receipt_valid"
+        }
+      ],
+      "next": "verify_local"
+    },
+    {
+      "id": "verify_local",
+      "name": "Local Verification",
+      "actor": "worker",
+      "mode": "automated",
+      "capability": "L2",
+      "description": "Run local unit and regression test suites and produce a signed verification receipt.",
+      "gates": [
+        {
+          "type": "receipt_valid"
+        }
+      ],
+      "verification": {
+        "mode": "local",
+        "commands": [
+          "python3 -m unittest discover -s tests"
+        ]
+      },
+      "on_reject": "implement",
+      "next": "deliver_pr"
+    },
+    {
+      "id": "deliver_pr",
+      "name": "Deliver Pull Request",
+      "actor": "orchestrator",
+      "mode": "automated",
+      "description": "Open a pull request, confirm repository CI passes, and await human review merge.",
+      "gates": [
+        {
+          "type": "ci_passed"
+        },
+        {
+          "type": "pr_merged"
+        }
+      ],
+      "delivery": {
+        "strategy": "pull-request",
+        "merge_owner": "human",
+        "dependent_policy": "wait_for_merge"
+      },
+      "on_reject": "implement",
+      "next": "done"
+    }
+  ]
+}

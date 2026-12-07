@@ -1,0 +1,127 @@
+{
+  "schema_version": 2,
+  "workflow_id": "hybrid-research",
+  "version": 1,
+  "description": "Versatile hybrid research and thesis workflow synchronizing written chapters, code experiments, reproducible benchmarks, and advisor review across local files and MCP-connected documents.",
+  "applies_to": [
+    "research",
+    "thesis",
+    "paper",
+    "experiment",
+    "benchmark",
+    "hybrid"
+  ],
+  "stages": [
+    {
+      "id": "hypothesis",
+      "name": "Hypothesis & Chapter Outline",
+      "actor": "orchestrator",
+      "capability": "L3",
+      "description": "Define research questions, methodology, and chapter outline across local notes and remote writing tools.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/chapters/{{id}}-outline.md",
+        "mcp://overleaf/project/thesis/outline-{{id}}"
+      ],
+      "gates": [
+        {
+          "type": "artifact_exists",
+          "uri": "file://{{docs_dir}}/chapters/{{id}}-outline.md"
+        },
+        {
+          "type": "artifact_attested",
+          "uri": "mcp://overleaf/project/thesis/outline-{{id}}"
+        }
+      ],
+      "next": "experiment"
+    },
+    {
+      "id": "experiment",
+      "name": "Experiment Implementation",
+      "actor": "worker",
+      "mode": "isolated_worktree",
+      "capability": "L3",
+      "description": "Implement reproducible experimental code and datasets inside an isolated worktree.",
+      "required_artifacts": [
+        "file://experiments/{{id}}/**"
+      ],
+      "gates": [
+        {
+          "type": "artifact_modified",
+          "uri": "file://experiments/{{id}}/**"
+        }
+      ],
+      "next": "benchmark"
+    },
+    {
+      "id": "benchmark",
+      "name": "Benchmarks & Data Collection",
+      "actor": "worker",
+      "mode": "automated",
+      "capability": "L2",
+      "description": "Execute benchmarks and record objective metrics and plots for the study.",
+      "required_artifacts": [
+        "file://results/{{id}}/metrics.json"
+      ],
+      "gates": [
+        {
+          "type": "artifact_exists",
+          "uri": "file://results/{{id}}/metrics.json"
+        },
+        {
+          "type": "receipt_valid"
+        }
+      ],
+      "verification": {
+        "mode": "local",
+        "commands": [
+          "python3 scripts/run_benchmark.py --id {{id}}"
+        ]
+      },
+      "on_reject": "experiment",
+      "next": "writeup"
+    },
+    {
+      "id": "writeup",
+      "name": "Synchronize Written Chapter & Figures",
+      "actor": "orchestrator",
+      "capability": "L3",
+      "description": "Update the manuscript text, tables, and figures to stay synchronized with verified benchmark results.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/chapters/{{id}}.tex",
+        "mcp://overleaf/project/thesis/chapter-{{id}}"
+      ],
+      "gates": [
+        {
+          "type": "artifact_modified",
+          "uri": "file://{{docs_dir}}/chapters/{{id}}.tex"
+        },
+        {
+          "type": "artifact_attested",
+          "uri": "mcp://overleaf/project/thesis/chapter-{{id}}"
+        }
+      ],
+      "on_reject": "benchmark",
+      "next": "advisor_review"
+    },
+    {
+      "id": "advisor_review",
+      "name": "Advisor & Author Review",
+      "actor": "human",
+      "description": "Obtain explicit CLI sign-off confirming written chapter and experimental artifacts are synchronized.",
+      "gates": [
+        {
+          "type": "human_approval",
+          "mode": "cli_only",
+          "prompt": "Approve synchronized chapter text, figures, and benchmark evidence?"
+        }
+      ],
+      "delivery": {
+        "strategy": "branch-only",
+        "merge_owner": "human",
+        "dependent_policy": "wait_for_merge"
+      },
+      "on_reject": "writeup",
+      "next": "done"
+    }
+  ]
+}
