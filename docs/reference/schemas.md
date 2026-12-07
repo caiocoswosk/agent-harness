@@ -49,6 +49,7 @@ Stored at `<harness_home>/config.json` (`.harness/config.json` for in-repo and `
 - `storage.lease_sync`: `"remote"` | `"local-only"`.
 - `governance.enforcement`: `"advisory"` | `"scoped"` | `"strict"`.
 - `governance.respect_existing_hooks`: Boolean; when `true`, pre-existing Git hooks are chained (`pre-commit.pre-harness`) rather than overwritten.
+- `delivery` / `verification` _(optional)_: Explicit project-level delivery and verification defaults (see [Section 10](#10-delivery--verification-configuration)).
 
 ---
 
@@ -296,8 +297,8 @@ metadata:
 | `phase` | string | Logical phase or milestone grouping. |
 | `kind` | string | `"feature"` \| `"fix"` \| `"hotfix"` \| `"ops"` \| `"chore"`. |
 | `capability` | string | `"L1"` \| `"L2"` \| `"L3"` \| `"L4"` \| `"L5"`. |
-| `status` | string | `"pending"` \| `"reserved"` \| `"in_progress"` \| `"verified"` \| `"merged"` \| `"done"` \| `"failed"` \| `"blocked"`. |
-| `depends_on` | list[str] | Upstream task IDs that must reach `merged` or `done` first. |
+| `status` | string | `"pending"` \| `"reserved"` \| `"in_progress"` \| `"verified"` \| `"awaiting_review"` \| `"pr_open"` \| `"merged"` \| `"delivered"` \| `"done"` \| `"failed"` \| `"blocked"`. |
+| `depends_on` | list[str] | Upstream task IDs that must reach `merged` or `done` (or `awaiting_review`/`pr_open`/`verified` under `stacked_pr`) first. |
 | `owned_paths` | list[str] | Glob patterns writable by the worker. |
 | `readonly_paths` | list[str] | Context files readable but never writable by the worker. |
 | `exclusive_resources` | list[str] | Serialization tags (e.g., `"db-local"`). |
@@ -305,11 +306,17 @@ metadata:
 | `dod` | list[str] | Objective Definition-of-Done checklist items. |
 | `request` | string | Verbatim user request for traceability. |
 | `plan_doc` | string | Path to the associated design/plan Markdown file. |
-| `merge_commit` | string \| null | Commit SHA written by `merge` when transitioning to `merged`. |
+| `merge_commit` | string \| null | Commit SHA written by `merge` or `sync` when transitioning to `merged`. |
 | `max_iterations` | integer | Maximum worker iterations before anti-stall stop (exit `4`). |
 | `timeout_sec` | integer | Hard lease deadline in seconds. |
 | `heartbeat_ttl_sec` | integer | Lease renewal TTL window in seconds. |
-| `metadata` | mapping | Optional extension metadata (e.g., `isolation`, `max_attempts`). |
+| `metadata` | mapping | Optional extension metadata (e.g., `isolation`, `max_attempts`, `dependent_policy`). |
+| `workflow_id` | string | Optional bound workflow ID (emitted in v2 frontmatter only when non-empty). |
+| `pr_url` | string | Optional Pull Request URL recorded by `deliver` / `sync` (emitted only when non-empty). |
+| `pr_number` | integer \| null | Optional Pull Request number recorded by `deliver` / `sync` (emitted only when set). |
+| `delivery_status` | string | Optional delivery lifecycle status (`pr_open`, `awaiting_review`, `merged`, `delivered`, `closed`). |
+| `repo` | string | Optional workspace repo alias for multi-repo tasks (emitted only when non-empty). |
+| `cross_repo_refs` | list[str] | Optional `<repo>@<ref>:<path>` references (emitted only when non-empty). |
 
 ---
 
@@ -589,3 +596,126 @@ Optional Level 1 state record managed by `WorkItemStore` (`src/agent_harness/cor
 | `baseline_hashes` | mapping | `{resolved_path: sha256_hex}` snapshots captured at stage entry for `artifact_modified` checks. |
 | `history[]` | list[object] | Append-only audit log (`started`, `attested`, `approved`, `rejected`, `skipped`, `advanced`, `reclassified`, `migrated`). |
 | `task_ids` | list[str] | Linked Level 2 task IDs (`docs/tasks/<ID>.md`). |
+
+---
+
+## 9. `VerificationReceipt` (with `ci_evidence`)
+
+Stored at `<state_dir>/receipts/<TASK_ID>-attempt-<N>.json` by `agent-harness verify`, and modeled in `src/agent_harness/core/ports.py` (`VerificationReceipt`) and `src/agent_harness/core/security.py` (`build_receipt()`, `validate_receipt()`). When verification runs in `local` mode, `ci_evidence` is omitted from serialized receipts so legacy local-only receipt digests and HMACs remain byte-identical. In `ci` or `hybrid` mode, `ci_evidence` is embedded inside the receipt and covered by the HMAC-SHA256 signature.
+
+```json
+{
+  "task_id": "T01",
+  "agent_id": "worker-1",
+  "attempt": 1,
+  "verified_at": "2026-12-07T18:30:00Z",
+  "head_sha": "7f3c9a12b4e50192837465abcdef1234567890ab",
+  "tree_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+  "verification_mode": "hybrid",
+  "commands": [
+    "python3 -m unittest tests/test_health.py -v"
+  ],
+  "results": [
+    {
+      "command": "python3 -m unittest tests/test_health.py -v",
+      "exit_code": 0,
+      "duration_ms": 245,
+      "stdout_tail": "OK\n",
+      "stderr_tail": ""
+    }
+  ],
+  "exit_codes": [
+    0
+  ],
+  "passed": true,
+  "worktree_path": "/repo/.worktrees/T01",
+  "summary": "Hybrid verification passed (1 local, 1 CI run(s)) for 7f3c9a12b4e5.",
+  "ci_evidence": {
+    "mode": "hybrid",
+    "provider": "github_actions",
+    "branch": "task/t01",
+    "head_sha": "7f3c9a12b4e50192837465abcdef1234567890ab",
+    "sha_verified": true,
+    "passed": true,
+    "workflows": [
+      "ci.yml"
+    ],
+    "runs": [
+      {
+        "provider": "github_actions",
+        "run_id": "123456789",
+        "workflow_name": "ci.yml",
+        "conclusion": "success",
+        "head_sha": "7f3c9a12b4e50192837465abcdef1234567890ab",
+        "run_url": "https://github.com/my-org/my-app/actions/runs/123456789",
+        "passed": true
+      }
+    ],
+    "errors": []
+  },
+  "digest": "9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e",
+  "hmac_sha256": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+}
+```
+
+### `VerificationReceipt` & `ci_evidence` Key Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `task_id` / `agent_id` / `attempt` | string / string / int | Task, worker agent, and attempt number bound to the receipt. |
+| `head_sha` / `tree_sha` | string | Exact Git commit and tree SHAs verified in the task worktree (checked by `complete` and `deliver`). |
+| `verification_mode` | string | `"local"` \| `"ci"` \| `"hybrid"` (written by CLI `verify` in `ci`/`hybrid` modes). |
+| `commands` / `exit_codes` / `results` | list | Local `verify_commands` executed and their exit codes / structured output tails. |
+| `passed` | boolean | `true` only when local commands (if required), `owned_paths` boundary checks, and `ci_evidence` (if present) all pass. |
+| `ci_evidence` | object | Optional CI proof block (`mode`, `provider`, `branch`, `head_sha`, `sha_verified`, `passed`, `workflows[]`, `runs[]`, `errors[]`; may include `skipped: true, reason: "local_verification_failed"` in `hybrid` mode if local checks fail). Omitted when empty. |
+| `ci_evidence.runs[]` | list[object] | Individual `CiCheckResult` entries (`provider`, `run_id`, `workflow_name`, `conclusion`, `head_sha`, `run_url`, `passed`). Every `head_sha` must match `receipt.head_sha`. |
+| `digest` / `hmac` / `hmac_sha256` | string | Canonical SHA-256 digest and HMAC-SHA256 signature computed with `<git-common-dir>/harness/secret`. (`VerificationReceipt.to_dict()` uses `hmac_sha256`; CLI receipts write `hmac`.) |
+
+---
+
+## 10. Delivery & Verification Configuration
+
+Used inside `<harness_home>/config.json` (project defaults) and individual stages of `<harness_home>/workflows/<id>.json` (per-stage overrides). Resolved by `resolve_delivery_policy()` (`src/agent_harness/core/delivery.py`) and `resolve_verification_config()` (`src/agent_harness/core/ci_verify.py`). See [PR Delivery & Hybrid/CI Verification](../guides/pr-and-ci-verification.md).
+
+```json
+{
+  "verification": {
+    "mode": "hybrid",
+    "local_commands": [
+      "python3 -m unittest discover -s tests"
+    ],
+    "ci_workflows": [
+      "ci.yml",
+      "harness-governance.yml"
+    ],
+    "push": true
+  },
+  "delivery": {
+    "strategy": "pull-request",
+    "merge_owner": "human",
+    "dependent_policy": "stacked_pr",
+    "base_branch": "main",
+    "remote": "origin",
+    "stealth": false,
+    "draft": false,
+    "push": true
+  }
+}
+```
+
+### Delivery & Verification Config Key Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `verification.mode` | string | `"local"` (default) \| `"ci"` \| `"hybrid"`. |
+| `verification.local_commands` | list[str] | Optional local verification commands overriding `task.verify_commands` (alias: `commands`). |
+| `verification.ci_workflows` | list[str] | Required CI workflow names or filenames in `ci`/`hybrid` mode (alias: `workflows`). |
+| `verification.push` | boolean | Whether `verify --mode ci|hybrid` pushes the task branch before checking CI (default: `false`). |
+| `delivery.strategy` | string | Required explicit strategy: `"local-merge"` \| `"pull-request"` \| `"branch-only"`. Never silently inferred if omitted everywhere. |
+| `delivery.merge_owner` | string | `"human"` (default for PRs) \| `"harness"` \| `"auto"`. |
+| `delivery.dependent_policy` | string | `"wait_for_merge"` (default) \| `"stacked_pr"`. |
+| `delivery.base_branch` | string | Target branch for merges or root PRs (default: `"main"` or `governance.protected_branch`). |
+| `delivery.remote` | string | Git remote name for pushes (default: `"origin"`). |
+| `delivery.stealth` | boolean | Omit `Harness-*` trailers and branding from PRs and merge commits (auto-enabled in stealth profiles). |
+| `delivery.draft` | boolean | Open PRs in draft state (`pr_open`) when `strategy == "pull-request"`. |
+| `delivery.push` | boolean | Push task branch before `pull-request` or `branch-only` delivery (default: `true`, or `false` under `local-only` lease sync). |
