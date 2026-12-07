@@ -1,0 +1,65 @@
+{
+  "schema_version": 2,
+  "workflow_id": "minimal",
+  "version": 1,
+  "description": "Lean 3-stage workflow for straightforward tasks: plan, implement with local verification, and deliver via local merge.",
+  "applies_to": [
+    "minimal",
+    "chore",
+    "small-task",
+    "quick"
+  ],
+  "stages": [
+    {
+      "id": "plan",
+      "name": "Plan Task",
+      "actor": "orchestrator",
+      "capability": "L2",
+      "description": "Define task ownership, acceptance criteria, and verification commands.",
+      "gates": [
+        {
+          "type": "tasks_registered_and_valid"
+        }
+      ],
+      "next": "implement"
+    },
+    {
+      "id": "implement",
+      "name": "Implement & Verify",
+      "actor": "worker",
+      "mode": "isolated_worktree",
+      "capability": "L3",
+      "description": "Implement changes in an isolated worktree and verify locally.",
+      "gates": [
+        {
+          "type": "receipt_valid"
+        }
+      ],
+      "verification": {
+        "mode": "local",
+        "commands": [
+          "python3 -m unittest discover -s tests"
+        ]
+      },
+      "next": "deliver"
+    },
+    {
+      "id": "deliver",
+      "name": "Deliver Changes",
+      "actor": "orchestrator",
+      "mode": "automated",
+      "description": "Merge verified worktree branch into the base branch.",
+      "gates": [
+        {
+          "type": "all_tasks_delivered"
+        }
+      ],
+      "delivery": {
+        "strategy": "local-merge",
+        "merge_owner": "harness",
+        "dependent_policy": "wait_for_merge"
+      },
+      "next": "done"
+    }
+  ]
+}

@@ -1,0 +1,160 @@
+{
+  "schema_version": 2,
+  "workflow_id": "product-full",
+  "version": 1,
+  "description": "Full product feature lifecycle from requirements, architecture, and optional prototype through human sign-off, task planning, implementation, hybrid verification, and pull-request delivery.",
+  "applies_to": [
+    "feature",
+    "product",
+    "redesign",
+    "epic",
+    "greenfield"
+  ],
+  "stages": [
+    {
+      "id": "requirements",
+      "name": "Requirements Specification",
+      "actor": "orchestrator",
+      "capability": "L3",
+      "description": "Capture user goals, acceptance criteria, constraints, and edge cases.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/requirements/{{id}}.md"
+      ],
+      "gates": [
+        {
+          "type": "artifact_modified",
+          "uri": "file://{{docs_dir}}/requirements/{{id}}.md"
+        }
+      ],
+      "next": "architecture"
+    },
+    {
+      "id": "architecture",
+      "name": "Architecture & Design",
+      "actor": "orchestrator",
+      "capability": "L4",
+      "description": "Document API contracts, module boundaries, data flows, and trade-offs.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/architecture/{{id}}.md"
+      ],
+      "gates": [
+        {
+          "type": "artifact_exists",
+          "uri": "file://{{docs_dir}}/architecture/{{id}}.md"
+        }
+      ],
+      "on_reject": "requirements",
+      "next": "prototype"
+    },
+    {
+      "id": "prototype",
+      "name": "Prototype (Low-Fi / Hi-Fi)",
+      "actor": "worker",
+      "mode": "isolated_worktree",
+      "capability": "L3",
+      "description": "Build an interactive or visual prototype to validate UX and technical assumptions.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/prototypes/{{id}}.*"
+      ],
+      "gates": [
+        {
+          "type": "artifact_exists",
+          "uri": "file://{{docs_dir}}/prototypes/{{id}}.*"
+        }
+      ],
+      "optional": true,
+      "skippable": true,
+      "on_reject": "architecture",
+      "next": "human_approval"
+    },
+    {
+      "id": "human_approval",
+      "name": "Human Scope & Design Approval",
+      "actor": "human",
+      "description": "Review requirements, architecture, and prototype before decomposing implementation tasks.",
+      "gates": [
+        {
+          "type": "human_approval",
+          "mode": "chat_or_cli",
+          "prompt": "Approve requirements, architecture, and prototype before implementation?"
+        }
+      ],
+      "on_reject": "requirements",
+      "next": "plan_tasks"
+    },
+    {
+      "id": "plan_tasks",
+      "name": "Plan Parallel Tasks",
+      "actor": "orchestrator",
+      "capability": "L3",
+      "description": "Decompose the approved design into parallelizable tasks with disjoint owned paths.",
+      "gates": [
+        {
+          "type": "tasks_registered_and_valid"
+        }
+      ],
+      "next": "implement"
+    },
+    {
+      "id": "implement",
+      "name": "Implement Tasks",
+      "actor": "worker",
+      "mode": "isolated_worktree",
+      "capability": "L3",
+      "description": "Execute tasks inside isolated worktrees with scoped commits.",
+      "gates": [
+        {
+          "type": "receipt_valid"
+        }
+      ],
+      "next": "verify"
+    },
+    {
+      "id": "verify",
+      "name": "Hybrid Verification (Local + CI)",
+      "actor": "ci",
+      "mode": "automated",
+      "description": "Confirm local verification receipts and repository CI checks pass on the same commit SHA.",
+      "gates": [
+        {
+          "type": "receipt_valid"
+        },
+        {
+          "type": "ci_passed"
+        }
+      ],
+      "verification": {
+        "mode": "hybrid",
+        "local_commands": [
+          "python3 -m unittest discover -s tests"
+        ],
+        "ci_workflows": [
+          "ci.yml"
+        ]
+      },
+      "on_reject": "implement",
+      "next": "deliver"
+    },
+    {
+      "id": "deliver",
+      "name": "Deliver Pull Request",
+      "actor": "orchestrator",
+      "mode": "automated",
+      "description": "Deliver verified branches via pull request and synchronize merge status.",
+      "gates": [
+        {
+          "type": "all_tasks_delivered"
+        },
+        {
+          "type": "pr_merged"
+        }
+      ],
+      "delivery": {
+        "strategy": "pull-request",
+        "merge_owner": "human",
+        "dependent_policy": "wait_for_merge"
+      },
+      "next": "done"
+    }
+  ]
+}
