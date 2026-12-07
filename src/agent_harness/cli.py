@@ -39,12 +39,16 @@ BUNDLED_PROTOCOL_PATH = _HARNESS_PKG_DIR / "data" / "PROTOCOL.md"
 CLI_CMD = os.environ.get("HARNESS_CLI_CMD", "agent-harness").strip() or "agent-harness"
 
 from agent_harness import __version__
+from agent_harness.core import artifacts as artifacts_core
 from agent_harness.core import capability as cap
 from agent_harness.core import doctor as doctor_core
 from agent_harness.core import inspect_repo as inspect_core
 from agent_harness.core import layout as layout_core
 from agent_harness.core import runner as runner_core
 from agent_harness.core import security as sec
+from agent_harness.core import workflow_diagram as wf_diagram_core
+from agent_harness.core import workflow_insights as wf_insights_core
+from agent_harness.core import workflows as wf_core
 from agent_harness.core.glob_match import (
     atomic_write_json,
     atomic_write_text,
@@ -4362,6 +4366,1589 @@ def cmd_protocol(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Workflows, Level 1 Work Items, Dynamic Agent Guide & Two-Phase Setup (V2-07)
+# ---------------------------------------------------------------------------
+
+VALID_DELIVERY_STRATEGIES: tuple[str, ...] = ("local-merge", "pull-request", "branch-only")
+VALID_VERIFICATION_MODES: tuple[str, ...] = ("local", "ci", "hybrid")
+
+
+def _workflow_store(root: pathlib.Path, layout: layout_core.ProjectLayout | None = None) -> wf_core.WorkflowStore:
+    lay = layout if layout is not None else resolve_layout(root)
+    if lay is not None:
+        return wf_core.WorkflowStore.from_layout(lay)
+    return wf_core.WorkflowStore(_harness_home(root) / "workflows")
+
+
+def _approval_mode_for_root(root: pathlib.Path, layout: layout_core.ProjectLayout | None = None) -> str:
+    lay = layout if layout is not None else resolve_layout(root)
+    cfg: dict[str, Any] = {}
+    if lay is not None:
+        cfg = dict(lay.config)
+    else:
+        cfg_path = _harness_home(root) / "config.json"
+        if cfg_path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                raw = load_json(cfg_path)
+                if isinstance(raw, dict):
+                    cfg = raw
+    ha = cfg.get("human_approval")
+    if isinstance(ha, dict):
+        raw_mode = str(ha.get("mode", "chat_or_cli")).strip()
+        if raw_mode in wf_core.VALID_APPROVAL_MODES:
+            return raw_mode
+    return "chat_or_cli"
+
+
+def _default_workflow_id(root: pathlib.Path, layout: layout_core.ProjectLayout | None = None) -> str:
+    lay = layout if layout is not None else resolve_layout(root)
+    if lay is not None:
+        raw = lay.config.get("default_workflow")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def _work_item_store(
+    root: pathlib.Path,
+    *,
+    layout: layout_core.ProjectLayout | None = None,
+    wf_store: wf_core.WorkflowStore | None = None,
+) -> wf_core.WorkItemStore:
+    lay = layout if layout is not None else resolve_layout(root)
+    store = wf_store if wf_store is not None else _workflow_store(root, lay)
+    repo_root = main_checkout_root(root) if _git_repo(root) else root
+    items_dir = state_dir(root) / "items"
+    return wf_core.WorkItemStore(
+        items_dir,
+        store,
+        repo_root=repo_root,
+        layout=lay,
+        approval_mode=_approval_mode_for_root(root, lay),
+    )
+
+
+def _parse_gate_spec(raw: str) -> wf_core.WorkflowGate:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Gate specification cannot be empty.")
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON gate specification must be an object.")
+        return wf_core.WorkflowGate.from_dict(parsed)
+    if ":" in text:
+        gtype, arg = text.split(":", 1)
+        gtype = gtype.strip()
+        arg = arg.strip()
+        if gtype == "human_approval":
+            return wf_core.WorkflowGate(type="human_approval", mode=arg)
+        if gtype in ("artifact_exists", "artifact_modified", "artifact_attested", "plan_exists"):
+            return wf_core.WorkflowGate(type=gtype, uri=arg)
+        if gtype == "command":
+            return wf_core.WorkflowGate(type="command", command=arg)
+        raise ValueError(f"Unsupported gate specification '{text}'.")
+    return wf_core.WorkflowGate(type=text)
+
+
+def _parse_delivery_arg(
+    raw: str,
+    *,
+    merge_owner: str | None = None,
+    dependent_policy: str | None = None,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    text = str(raw or "").strip()
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("--set-delivery JSON value must be an object.")
+        result = dict(parsed)
+    else:
+        if text not in VALID_DELIVERY_STRATEGIES:
+            raise ValueError(
+                f"Unsupported delivery strategy '{text}' (expected one of {', '.join(VALID_DELIVERY_STRATEGIES)})."
+            )
+        result = dict(existing or {})
+        result["strategy"] = text
+        if merge_owner:
+            result["merge_owner"] = merge_owner
+        elif "merge_owner" not in result:
+            result["merge_owner"] = "harness" if text == "local-merge" else "human"
+        if dependent_policy:
+            result["dependent_policy"] = dependent_policy
+        elif "dependent_policy" not in result:
+            result["dependent_policy"] = "wait_for_merge"
+    if merge_owner:
+        result["merge_owner"] = merge_owner
+    if dependent_policy:
+        result["dependent_policy"] = dependent_policy
+    return result
+
+
+def _parse_verification_arg(raw: str, *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    text = str(raw or "").strip()
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("--set-verification JSON value must be an object.")
+        return dict(parsed)
+    if text not in VALID_VERIFICATION_MODES:
+        raise ValueError(
+            f"Unsupported verification mode '{text}' (expected one of {', '.join(VALID_VERIFICATION_MODES)})."
+        )
+    result = dict(existing or {})
+    result["mode"] = text
+    return result
+
+
+def _parse_attestation_spec(raw: str) -> tuple[str, str]:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Attestation specification cannot be empty.")
+    if "=" in text:
+        uri, summary = text.split("=", 1)
+        return uri.strip(), summary.strip()
+    return text, ""
+
+
+def _parse_stage_map(entries: list[str] | None) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --map entry '{raw}': expected 'old_stage=new_stage'.")
+        old_s, new_s = raw.split("=", 1)
+        old_s, new_s = old_s.strip(), new_s.strip()
+        if not old_s or not new_s:
+            raise ValueError(f"Invalid --map entry '{raw}': both old and new stage IDs are required.")
+        mapping[old_s] = new_s
+    return mapping
+
+
+def _extract_workflow_delivery_verification(
+    wf: wf_core.WorkflowDefinition,
+) -> tuple[str | None, str | None]:
+    delivery_strategy: str | None = None
+    verification_mode: str | None = None
+    for st in wf.stages:
+        if st.delivery and st.delivery.get("strategy"):
+            delivery_strategy = str(st.delivery["strategy"])
+        if st.verification and st.verification.get("mode"):
+            verification_mode = str(st.verification["mode"])
+    return delivery_strategy, verification_mode
+
+
+def _apply_delivery_verification_to_workflow(
+    wf: wf_core.WorkflowDefinition,
+    *,
+    delivery_strategy: str | None = None,
+    verification_mode: str | None = None,
+) -> wf_core.WorkflowDefinition:
+    stages = list(wf.stages)
+    if delivery_strategy and stages:
+        d_idx = next(
+            (i for i in range(len(stages) - 1, -1, -1) if stages[i].delivery),
+            len(stages) - 1,
+        )
+        new_delivery = _parse_delivery_arg(delivery_strategy, existing=dict(stages[d_idx].delivery))
+        stages[d_idx] = dataclasses.replace(stages[d_idx], delivery=new_delivery)
+    if verification_mode and stages:
+        v_idx = next(
+            (i for i in range(len(stages) - 1, -1, -1) if stages[i].verification),
+            max(0, len(stages) - 2),
+        )
+        new_verify = _parse_verification_arg(verification_mode, existing=dict(stages[v_idx].verification))
+        stages[v_idx] = dataclasses.replace(stages[v_idx], verification=new_verify)
+    return dataclasses.replace(wf, stages=tuple(stages))
+
+
+def cmd_workflow_list(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    store = _workflow_store(root)
+    try:
+        workflows = store.list_workflows()
+    except wf_core.WorkflowError as exc:
+        print(f"workflow list error: {exc}", file=sys.stderr)
+        return 1
+    presets = wf_diagram_core.list_workflow_presets()
+    payload = {
+        "workflows_dir": str(store.workflows_dir),
+        "workflows": [
+            {
+                "workflow_id": wf.workflow_id,
+                "version": wf.version,
+                "stages_count": len(wf.stages),
+                "stages": list(wf.stage_ids()),
+                "applies_to": list(wf.applies_to),
+                "description": wf.description,
+                "versions": store.list_versions(wf.workflow_id),
+            }
+            for wf in workflows
+        ],
+        "presets": presets,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        if not workflows:
+            print(f"No workflows registered in {store.workflows_dir}.")
+            if presets:
+                print(f"Available bundled presets: {', '.join(presets)}")
+                print(f"Add one with: {CLI_CMD} workflow add <id> --preset <preset>")
+        else:
+            print(f"Registered workflows ({len(workflows)}):")
+            for wf in workflows:
+                tags = ", ".join(wf.applies_to) if wf.applies_to else "—"
+                print(f"  - {wf.workflow_id} (v{wf.version}, {len(wf.stages)} stages) [{tags}] — {wf.description}")
+            if presets:
+                print(f"\nBundled presets: {', '.join(presets)}")
+    return 0
+
+
+def cmd_workflow_show(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    store = _workflow_store(root)
+    try:
+        wf = store.require_workflow(args.workflow_id, version=args.version)
+    except wf_core.WorkflowError as exc:
+        print(f"workflow show error: {exc}", file=sys.stderr)
+        return 1
+    versions = store.list_versions(wf.workflow_id)
+    if args.json:
+        payload = wf.to_dict()
+        payload["available_versions"] = versions
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        lines = [
+            f"Workflow: {wf.workflow_id} (v{wf.version})",
+            f"  Versions:    {', '.join(f'v{v}' for v in versions) if versions else f'v{wf.version}'}",
+            f"  Applies to:  {', '.join(wf.applies_to) if wf.applies_to else '—'}",
+        ]
+        if wf.description:
+            lines.append(f"  Description: {wf.description}")
+        if wf.scope_guard is not None:
+            sg = wf.scope_guard
+            lines.append(
+                f"  Scope guard: policy={sg.policy}"
+                + (f", promote_to={sg.promote_to}" if sg.promote_to else "")
+                + (f", forbid={list(sg.forbid_categories)}" if sg.forbid_categories else "")
+                + (f", watched={list(sg.watched_paths)}" if sg.watched_paths else "")
+            )
+        lines.append("  Stages:")
+        for idx, st in enumerate(wf.stages, start=1):
+            opt = " [optional]" if st.is_skippable else ""
+            cap_str = f"/{st.capability}" if st.capability else ""
+            trans = f"-> {st.next or 'done'}" + (f" (reject -> {st.on_reject})" if st.on_reject else "")
+            lines.append(f"    {idx}. {st.id} ({st.name}) [{st.actor}{cap_str}]{opt} {trans}")
+        print("\n".join(lines))
+    return 0
+
+
+def cmd_workflow_add(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    if args.preset and args.from_file:
+        print("workflow add error: specify only one of --preset or --from-file.", file=sys.stderr)
+        return 2
+    store = _workflow_store(root)
+    try:
+        if args.from_file:
+            src_path = pathlib.Path(args.from_file).expanduser().resolve()
+            raw_data = load_json(src_path)
+            if not isinstance(raw_data, dict):
+                raise wf_core.WorkflowValidationError(f"{src_path} must contain a JSON object.")
+            raw_data = dict(raw_data)
+            raw_data["workflow_id"] = args.workflow_id
+            raw_data.setdefault("version", 1)
+            wf = wf_core.WorkflowDefinition.from_dict(raw_data)
+            source_desc = f"file:{src_path}"
+        elif args.preset:
+            preset_wf = wf_diagram_core.load_workflow_preset(args.preset)
+            wf = dataclasses.replace(preset_wf, workflow_id=args.workflow_id, version=1)
+            source_desc = f"preset:{args.preset}"
+        else:
+            available = wf_diagram_core.list_workflow_presets()
+            preset_name = args.workflow_id if args.workflow_id in available else "minimal"
+            preset_wf = wf_diagram_core.load_workflow_preset(preset_name)
+            wf = dataclasses.replace(preset_wf, workflow_id=args.workflow_id, version=1)
+            source_desc = f"preset:{preset_name}"
+        saved = store.add_workflow(wf, overwrite=bool(args.overwrite))
+    except (OSError, ValueError, wf_core.WorkflowError) as exc:
+        print(f"workflow add error: {exc}", file=sys.stderr)
+        return 1
+
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "WORKFLOW_ADDED",
+            {"workflow_id": saved.workflow_id, "version": saved.version, "source": source_desc},
+            now=now,
+        )
+
+    payload = {
+        "added": True,
+        "workflow_id": saved.workflow_id,
+        "version": saved.version,
+        "source": source_desc,
+        "path": str(store.workflow_path(saved.workflow_id)),
+        "workflow": saved.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Added workflow '{saved.workflow_id}' v{saved.version} ({len(saved.stages)} stages, source={source_desc}) "
+            f"at {store.workflow_path(saved.workflow_id)}"
+        )
+    return 0
+
+
+def cmd_workflow_edit(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    has_mutation = any(
+        [
+            args.add_stage,
+            args.remove_stage,
+            args.set_delivery,
+            args.set_verification,
+            args.from_file,
+            args.description is not None,
+        ]
+    )
+    if not has_mutation:
+        print(
+            "workflow edit error: specify at least one edit option "
+            "(--add-stage, --remove-stage, --set-delivery, --set-verification, --description, or --from-file).",
+            file=sys.stderr,
+        )
+        return 2
+
+    store = _workflow_store(root)
+    try:
+        current = store.require_workflow(args.workflow_id)
+        new_def: wf_core.WorkflowDefinition | None = None
+        if args.from_file:
+            src_path = pathlib.Path(args.from_file).expanduser().resolve()
+            raw_data = load_json(src_path)
+            if not isinstance(raw_data, dict):
+                raise wf_core.WorkflowValidationError(f"{src_path} must contain a JSON object.")
+            raw_data = dict(raw_data)
+            raw_data["workflow_id"] = args.workflow_id
+            new_def = wf_core.WorkflowDefinition.from_dict(raw_data)
+
+        add_stage_obj: wf_core.WorkflowStage | None = None
+        if args.add_stage:
+            parsed_gates = tuple(_parse_gate_spec(g) for g in (args.gate or []))
+            add_stage_obj = wf_core.WorkflowStage(
+                id=args.add_stage,
+                name=args.name or args.add_stage,
+                actor=args.actor or "orchestrator",
+                mode=args.mode or "interactive",
+                capability=args.capability or "",
+                required_artifacts=tuple(args.artifact or ()),
+                gates=parsed_gates,
+                on_reject=args.on_reject or "",
+                optional=bool(args.optional),
+                skippable=bool(args.optional),
+            )
+
+        delivery_arg: tuple[str, dict[str, Any]] | dict[str, Any] | None = None
+        if args.set_delivery:
+            base_wf = new_def or current
+            target_st = base_wf.get_stage(args.stage) if args.stage else None
+            if args.stage and target_st is None and (not add_stage_obj or add_stage_obj.id != args.stage):
+                raise wf_core.WorkflowValidationError(f"Unknown stage '{args.stage}' for --set-delivery.")
+            existing_del = dict(target_st.delivery) if target_st is not None else None
+            if existing_del is None and not args.stage:
+                last_del = next((s for s in reversed(base_wf.stages) if s.delivery), None)
+                existing_del = dict(last_del.delivery) if last_del is not None else None
+            d_cfg = _parse_delivery_arg(
+                args.set_delivery,
+                merge_owner=args.merge_owner,
+                dependent_policy=args.dependent_policy,
+                existing=existing_del,
+            )
+            delivery_arg = (args.stage, d_cfg) if args.stage else d_cfg
+
+        verify_arg: tuple[str, dict[str, Any]] | dict[str, Any] | None = None
+        if args.set_verification:
+            base_wf = new_def or current
+            target_st = base_wf.get_stage(args.stage) if args.stage else None
+            if args.stage and target_st is None and (not add_stage_obj or add_stage_obj.id != args.stage):
+                raise wf_core.WorkflowValidationError(f"Unknown stage '{args.stage}' for --set-verification.")
+            existing_ver = dict(target_st.verification) if target_st is not None else None
+            if existing_ver is None and not args.stage:
+                last_ver = next((s for s in reversed(base_wf.stages) if s.verification), None)
+                existing_ver = dict(last_ver.verification) if last_ver is not None else None
+            v_cfg = _parse_verification_arg(args.set_verification, existing=existing_ver)
+            verify_arg = (args.stage, v_cfg) if args.stage else v_cfg
+
+        updated = store.edit_workflow(
+            args.workflow_id,
+            new_definition=new_def,
+            description=args.description,
+            add_stage=add_stage_obj,
+            after_stage=args.after,
+            before_stage=args.before,
+            remove_stage=args.remove_stage,
+            set_delivery=delivery_arg,
+            set_verification=verify_arg,
+        )
+    except (OSError, ValueError, wf_core.WorkflowError) as exc:
+        print(f"workflow edit error: {exc}", file=sys.stderr)
+        return 1
+
+    item_store = _work_item_store(root, wf_store=store)
+    active_prev_items = [
+        it.item_id
+        for it in item_store.list_items()
+        if it.workflow_id == updated.workflow_id
+        and it.status not in ("completed", "cancelled")
+        and it.workflow_version != updated.version
+    ]
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "WORKFLOW_EDITED",
+            {
+                "workflow_id": updated.workflow_id,
+                "previous_version": current.version,
+                "version": updated.version,
+                "active_items_on_previous_versions": active_prev_items,
+            },
+            now=now,
+        )
+
+    payload = {
+        "edited": True,
+        "workflow_id": updated.workflow_id,
+        "previous_version": current.version,
+        "version": updated.version,
+        "active_items_on_previous_versions": active_prev_items,
+        "workflow": updated.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Updated workflow '{updated.workflow_id}': v{current.version} -> v{updated.version} "
+            f"({len(updated.stages)} stages)."
+        )
+        if active_prev_items:
+            print(
+                f"Active item(s) still on prior versions: {', '.join(active_prev_items)}. "
+                f"Run `{CLI_CMD} workflow migrate {updated.workflow_id} --to-version {updated.version} "
+                f"--policy grandfather|migrate` to apply a migration policy."
+            )
+    return 0
+
+
+def cmd_workflow_migrate(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    try:
+        stage_map = _parse_stage_map(args.map)
+    except ValueError as exc:
+        print(f"workflow migrate error: {exc}", file=sys.stderr)
+        return 2
+
+    item_store = _work_item_store(root)
+    try:
+        result = item_store.migrate_items_to_version(
+            args.workflow_id,
+            args.to_version,
+            policy=args.policy,
+            stage_map=stage_map or None,
+            include_earlier=args.include_earlier,
+        )
+    except wf_core.WorkflowError as exc:
+        print(f"workflow migrate error: {exc}", file=sys.stderr)
+        return 1
+
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "WORKFLOW_MIGRATED",
+            {
+                "workflow_id": args.workflow_id,
+                "target_version": args.to_version,
+                "policy": args.policy,
+                "migrated": result.get("migrated", []),
+                "grandfathered": result.get("grandfathered", []),
+            },
+            now=now,
+        )
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Workflow '{args.workflow_id}' migration to v{args.to_version} (policy={args.policy}): "
+            f"migrated={len(result.get('migrated', []))}, grandfathered={len(result.get('grandfathered', []))}"
+        )
+        for item_id in result.get("migrated", []):
+            print(f"  - migrated: {item_id}")
+        for item_id in result.get("grandfathered", []):
+            print(f"  - grandfathered: {item_id}")
+    return 0
+
+
+def cmd_workflow_diagram(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    store = _workflow_store(root)
+    item_store = _work_item_store(root, wf_store=store)
+
+    item: wf_core.WorkItem | None = None
+    wf: wf_core.WorkflowDefinition | None = None
+    try:
+        if args.item:
+            item = item_store.require_item(args.item)
+            wf_id = args.workflow_id or item.workflow_id
+            version = args.version if args.version is not None else item.workflow_version
+            wf = store.require_workflow(wf_id, version=version)
+        elif args.workflow_id:
+            wf = store.get_workflow(args.workflow_id, version=args.version)
+            if wf is None and args.version is None:
+                if args.workflow_id in wf_diagram_core.list_workflow_presets():
+                    wf = wf_diagram_core.load_workflow_preset(args.workflow_id)
+            if wf is None:
+                raise wf_core.WorkflowNotFoundError(f"Workflow {args.workflow_id!r} not found.")
+        else:
+            default_id = _default_workflow_id(root)
+            if default_id:
+                wf = store.get_workflow(default_id, version=args.version)
+            if wf is None:
+                existing = store.list_workflows()
+                if existing:
+                    wf = existing[0]
+            if wf is None:
+                raise wf_core.WorkflowNotFoundError(
+                    "No workflow specified and no workflows registered. "
+                    f"Pass <workflow_id> or run `{CLI_CMD} workflow add <id> --preset dev-standard`."
+                )
+
+        if args.live and item is None:
+            active_for_wf = [
+                it
+                for it in item_store.list_items()
+                if it.workflow_id == wf.workflow_id and it.status not in ("completed", "cancelled")
+            ]
+            if len(active_for_wf) == 1:
+                item = active_for_wf[0]
+            else:
+                print(
+                    "workflow diagram error: --live requires --item <ITEM_ID> "
+                    f"(found {len(active_for_wf)} active item(s) for '{wf.workflow_id}').",
+                    file=sys.stderr,
+                )
+                return 2
+    except wf_core.WorkflowError as exc:
+        print(f"workflow diagram error: {exc}", file=sys.stderr)
+        return 1
+
+    use_markdown = bool(args.markdown or (args.out and str(args.out).lower().endswith(".md")))
+    if use_markdown:
+        rendered = wf_diagram_core.render_workflow_markdown(wf, item=item, live=bool(args.live))
+    else:
+        rendered = wf_diagram_core.compile_mermaid(wf, item=item, live=bool(args.live))
+
+    if args.out:
+        out_path = pathlib.Path(args.out).expanduser()
+        if not out_path.is_absolute():
+            out_path = (root / out_path).resolve()
+        atomic_write_text(out_path, rendered)
+        print(f"Wrote workflow diagram for '{wf.workflow_id}' v{wf.version} to {out_path}")
+    else:
+        print(rendered, end="")
+    return 0
+
+
+def cmd_workflow_insights(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    store = _workflow_store(root)
+    item_store = _work_item_store(root, wf_store=store)
+    try:
+        report = wf_insights_core.analyze_workflow_insights(
+            state_file(root, EVENTS_FILE_NAME),
+            items=item_store.list_items(),
+            workflows=store.list_workflows(),
+            min_occurrences=args.min_occurrences,
+        )
+    except (ValueError, wf_core.WorkflowError) as exc:
+        print(f"workflow insights error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(wf_insights_core.render_insights_text(report))
+    return 0
+
+
+def cmd_workflow(args: argparse.Namespace) -> int:
+    handlers = {
+        "list": cmd_workflow_list,
+        "show": cmd_workflow_show,
+        "add": cmd_workflow_add,
+        "edit": cmd_workflow_edit,
+        "migrate": cmd_workflow_migrate,
+        "diagram": cmd_workflow_diagram,
+        "insights": cmd_workflow_insights,
+    }
+    fn = handlers.get(args.workflow_command)
+    if fn is None:
+        print(f"Unknown workflow subcommand: {args.workflow_command}", file=sys.stderr)
+        return 1
+    return fn(args)
+
+
+def _board_tasks_validator(root: pathlib.Path):
+    def _validate(item: wf_core.WorkItem) -> tuple[bool, str]:
+        if _board_active(root) or (root / HARNESS_DIR_NAME / TASKS_FILE_NAME).is_file():
+            try:
+                tasks_doc, routing_doc = load_tasks_and_routing(root)
+                errors = validate_plan_docs(tasks_doc, routing_doc)
+                if errors:
+                    return False, "; ".join(errors)
+                if item.task_ids:
+                    known = {t["id"] for t in tasks_doc.get("tasks", [])}
+                    missing = [tid for tid in item.task_ids if tid not in known]
+                    if missing:
+                        return False, f"Linked task(s) missing from board: {', '.join(missing)}."
+                if tasks_doc.get("tasks"):
+                    return True, f"{len(tasks_doc['tasks'])} task(s) registered and valid."
+            except Exception as exc:
+                return False, f"Task plan validation failed: {exc}"
+        if item.metadata.get("tasks_valid"):
+            return True, "Tasks registered and valid."
+        return False, "No valid tasks registered for this work item yet."
+
+    return _validate
+
+
+def _board_tasks_delivered_checker(root: pathlib.Path):
+    def _check(item: wf_core.WorkItem) -> tuple[bool, str]:
+        if item.task_ids and (_board_active(root) or (root / HARNESS_DIR_NAME / TASKS_FILE_NAME).is_file()):
+            try:
+                state, tasks_doc, _ = load_or_init_state(root)
+                pending: list[str] = []
+                for tid in item.task_ids:
+                    ts = state["tasks"].get(tid)
+                    if not ts or not _is_dep_satisfied(ts, state, tasks_doc):
+                        pending.append(tid)
+                if not pending:
+                    return True, f"All {len(item.task_ids)} linked task(s) delivered."
+                return False, f"Linked task(s) not yet delivered: {', '.join(pending)}."
+            except Exception as exc:
+                return False, f"Could not verify linked task delivery: {exc}"
+        if item.metadata.get("all_tasks_delivered"):
+            return True, "All linked tasks delivered."
+        return False, "Linked tasks are not yet all delivered."
+
+    return _check
+
+
+def cmd_item_start(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    if args.workflow and args.auto:
+        print("item start error: specify only one of --workflow or --auto.", file=sys.stderr)
+        return 2
+
+    lay = resolve_layout(root)
+    store = _workflow_store(root, lay)
+    item_store = _work_item_store(root, layout=lay, wf_store=store)
+
+    classification: dict[str, Any] | None = None
+    try:
+        if args.workflow:
+            workflow_id = args.workflow
+        else:
+            workflows = store.list_workflows()
+            if not workflows:
+                print(
+                    f"item start error: no workflows registered. Run `{CLI_CMD} setup` or "
+                    f"`{CLI_CMD} workflow add <id> --preset dev-standard` first.",
+                    file=sys.stderr,
+                )
+                return 1
+            query_text = " ".join(part for part in (args.title, args.request or "") if part).strip()
+            classification = wf_core.classify_request(
+                query_text,
+                workflows,
+                default_workflow_id=_default_workflow_id(root, lay),
+            )
+            workflow_id = str(classification["workflow_id"])
+
+        meta: dict[str, Any] = {}
+        if classification is not None:
+            meta["classification"] = {
+                "workflow_id": classification["workflow_id"],
+                "confidence": classification["confidence"],
+                "score": classification["score"],
+                "matched_signals": classification["matched_signals"],
+            }
+        item = item_store.start_item(
+            workflow_id,
+            args.title,
+            item_id=args.id,
+            request=args.request or "",
+            metadata=meta or None,
+            actor=args.actor,
+        )
+        wf = store.require_workflow(item.workflow_id, version=item.workflow_version)
+        guide = _build_effective_item_guide(root, item, wf, layout=lay)
+    except wf_core.WorkflowError as exc:
+        print(f"item start error: {exc}", file=sys.stderr)
+        return 1
+
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "WORK_ITEM_STARTED",
+            {
+                "item_id": item.item_id,
+                "workflow_id": item.workflow_id,
+                "workflow_version": item.workflow_version,
+                "current_stage": item.current_stage,
+                "auto_classified": bool(classification is not None),
+            },
+            now=now,
+        )
+
+    payload: dict[str, Any] = {
+        "started": True,
+        "item": item.to_dict(),
+        "guide": guide,
+    }
+    if classification is not None:
+        payload["classification"] = classification
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        auto_note = (
+            f" (auto-classified: confidence={classification['confidence']}, score={classification['score']})"
+            if classification is not None
+            else ""
+        )
+        print(
+            f"Started work item {item.item_id}: '{item.title}' on workflow "
+            f"'{item.workflow_id}' v{item.workflow_version}{auto_note}"
+        )
+        print(f"  Current stage: {item.current_stage}")
+        if guide.get("next_command"):
+            print(f"  Next command:  {guide['next_command']}")
+    return 0
+
+
+def cmd_item_show(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    lay = resolve_layout(root)
+    store = _workflow_store(root, lay)
+    item_store = _work_item_store(root, layout=lay, wf_store=store)
+    try:
+        item = item_store.require_item(args.item_id)
+    except wf_core.WorkflowError as exc:
+        print(f"item show error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(item.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        lines = [
+            f"Work Item: {item.item_id} — {item.title}",
+            f"  Workflow:  {item.workflow_id} (v{item.workflow_version})",
+            f"  Status:    {item.status}",
+            f"  Stage:     {item.current_stage}",
+            f"  Completed: {', '.join(item.completed_stages) if item.completed_stages else 'none'}",
+        ]
+        if item.skipped_stages:
+            skipped = ", ".join(f"{k} ({v})" for k, v in item.skipped_stages.items())
+            lines.append(f"  Skipped:   {skipped}")
+        if item.approvals:
+            appr = ", ".join(
+                f"{st} by {info.get('actor')} via {info.get('via')}"
+                for st, info in item.approvals.items()
+            )
+            lines.append(f"  Approvals: {appr}")
+        if item.attestations:
+            lines.append(f"  Attested:  {len(item.attestations)} artifact(s)")
+        if item.task_ids:
+            lines.append(f"  Tasks:     {', '.join(item.task_ids)}")
+        wf = store.get_workflow(item.workflow_id, version=item.workflow_version)
+        if wf is not None:
+            guide = _build_effective_item_guide(root, item, wf, layout=lay)
+            if guide.get("next_command"):
+                lines.append(f"  Next:      {guide['next_command']}")
+        print("\n".join(lines))
+    return 0
+
+
+def cmd_item_list(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    item_store = _work_item_store(root)
+    try:
+        items = item_store.list_items()
+    except wf_core.WorkflowError as exc:
+        print(f"item list error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"items": [it.to_dict() for it in items]}, indent=2, ensure_ascii=False))
+    else:
+        if not items:
+            print("No work items found.")
+        else:
+            print(f"Work items ({len(items)}):")
+            for it in items:
+                print(
+                    f"  - {it.item_id} [{it.status}] {it.workflow_id}@v{it.workflow_version} "
+                    f"(stage: {it.current_stage}) — {it.title}"
+                )
+    return 0
+
+
+def cmd_item_advance(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    lay = resolve_layout(root)
+    store = _workflow_store(root, lay)
+    item_store = _work_item_store(root, layout=lay, wf_store=store)
+
+    attestations: list[Any] = []
+    if args.attest:
+        try:
+            variables = item_store._template_vars(args.item_id)
+            for raw_att in args.attest:
+                uri, summary = _parse_attestation_spec(raw_att)
+                attestations.append(
+                    artifacts_core.record_attestation(
+                        uri,
+                        actor=args.actor,
+                        summary=summary,
+                        variables=variables,
+                    )
+                )
+        except (ValueError, artifacts_core.ArtifactError) as exc:
+            print(f"item advance error: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        res = item_store.advance_item(
+            args.item_id,
+            actor=args.actor,
+            attestations=attestations or None,
+            skip_optional=bool(args.skip),
+            skip_reason=args.skip_reason or "",
+            tasks_validator=_board_tasks_validator(root),
+            tasks_delivered_checker=_board_tasks_delivered_checker(root),
+        )
+    except wf_core.WorkflowError as exc:
+        print(f"item advance error: {exc}", file=sys.stderr)
+        return 1
+
+    with contextlib.suppress(OSError):
+        if res.skipped:
+            append_event(
+                root,
+                "stage_skipped",
+                {
+                    "item_id": args.item_id,
+                    "workflow_id": res.item.workflow_id,
+                    "workflow_version": res.item.workflow_version,
+                    "stage_id": res.from_stage,
+                    "to_stage": res.to_stage,
+                    "reason": args.skip_reason or "Skipped optional stage",
+                    "actor": args.actor,
+                },
+                now=now,
+            )
+        elif res.advanced:
+            append_event(
+                root,
+                "item_stage_advanced",
+                {
+                    "item_id": args.item_id,
+                    "workflow_id": res.item.workflow_id,
+                    "workflow_version": res.item.workflow_version,
+                    "from_stage": res.from_stage,
+                    "to_stage": res.to_stage,
+                    "actor": args.actor,
+                },
+                now=now,
+            )
+
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(res.message)
+        for g in res.gate_results:
+            mark = "PASS" if g.get("passed") else "FAIL"
+            print(f"  [{mark}] {g.get('type')}: {g.get('reason', '')}")
+    return 0 if res.advanced else 1
+
+
+def cmd_item_approve(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    lay = resolve_layout(root)
+    config_mode = _approval_mode_for_root(root, lay)
+    # Strict project-level cli_only always dominates stage-level chat_or_cli;
+    # otherwise defer to WorkItemStore so stage-level cli_only gates still enforce cli_only.
+    explicit_mode = "cli_only" if config_mode == "cli_only" else None
+
+    item_store = _work_item_store(root, layout=lay)
+    try:
+        updated = item_store.approve_item(
+            args.item_id,
+            actor=args.actor,
+            mode=explicit_mode,
+            via=args.via,
+            note=args.note or "",
+        )
+    except wf_core.ApprovalModeError as exc:
+        print(f"APPROVAL REJECTED: {exc}", file=sys.stderr)
+        return 2
+    except wf_core.WorkflowError as exc:
+        print(f"item approve error: {exc}", file=sys.stderr)
+        return 1
+
+    stage_id = updated.current_stage
+    approval_record = dict(updated.approvals.get(stage_id, {}))
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "item_approved",
+            {
+                "item_id": updated.item_id,
+                "workflow_id": updated.workflow_id,
+                "stage_id": stage_id,
+                "actor": args.actor,
+                "via": args.via,
+                "mode": approval_record.get("mode", config_mode),
+                "note": args.note or "",
+            },
+            now=now,
+        )
+
+    payload = {
+        "approved": True,
+        "item_id": updated.item_id,
+        "stage": stage_id,
+        "approval": approval_record,
+        "item": updated.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Approved item {updated.item_id} stage '{stage_id}' "
+            f"(actor={args.actor}, via={args.via}, mode={approval_record.get('mode', config_mode)})."
+        )
+        print(f"Next: {CLI_CMD} item advance {updated.item_id}")
+    return 0
+
+
+def cmd_item_reject(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    item_store = _work_item_store(root)
+    try:
+        res = item_store.reject_item(args.item_id, reason=args.reason, actor=args.actor)
+    except wf_core.WorkflowError as exc:
+        print(f"item reject error: {exc}", file=sys.stderr)
+        return 1
+
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "item_rejected",
+            {
+                "item_id": args.item_id,
+                "workflow_id": res.item.workflow_id,
+                "from_stage": res.from_stage,
+                "to_stage": res.to_stage,
+                "reason": args.reason,
+                "actor": args.actor,
+            },
+            now=now,
+        )
+
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(res.message)
+    return 0
+
+
+def cmd_item_reclassify(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    item_store = _work_item_store(root)
+    try:
+        before = item_store.require_item(args.item_id)
+        res = item_store.reclassify_item(
+            args.item_id,
+            args.to,
+            reason=args.reason,
+            actor=args.actor,
+        )
+    except wf_core.WorkflowError as exc:
+        print(f"item reclassify error: {exc}", file=sys.stderr)
+        return 1
+
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "item_reclassified",
+            {
+                "item_id": args.item_id,
+                "from_workflow": before.workflow_id,
+                "to_workflow": res.item.workflow_id,
+                "from_stage": res.from_stage,
+                "to_stage": res.to_stage,
+                "reason": args.reason,
+                "actor": args.actor,
+            },
+            now=now,
+        )
+
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(res.message)
+    return 0
+
+
+def cmd_item(args: argparse.Namespace) -> int:
+    handlers = {
+        "start": cmd_item_start,
+        "show": cmd_item_show,
+        "list": cmd_item_list,
+        "advance": cmd_item_advance,
+        "approve": cmd_item_approve,
+        "reject": cmd_item_reject,
+        "reclassify": cmd_item_reclassify,
+    }
+    fn = handlers.get(args.item_command)
+    if fn is None:
+        print(f"Unknown item subcommand: {args.item_command}", file=sys.stderr)
+        return 1
+    return fn(args)
+
+
+def _build_effective_item_guide(
+    root: pathlib.Path,
+    item: wf_core.WorkItem,
+    wf: wf_core.WorkflowDefinition,
+    *,
+    layout: layout_core.ProjectLayout | None = None,
+) -> dict[str, Any]:
+    lay = layout if layout is not None else resolve_layout(root)
+    config_mode = _approval_mode_for_root(root, lay)
+    repo_root = main_checkout_root(root) if _git_repo(root) else root
+    layout_vars = artifacts_core.build_template_vars(layout=lay, repo_root=repo_root, item_id=item.item_id, id=item.item_id)
+    guide = wf_core.build_stage_guide(item, wf, layout_vars=layout_vars, approval_mode=config_mode)
+    # Enforce project-level cli_only dominance even if a stage gate specifies chat_or_cli
+    if config_mode == "cli_only" and guide.get("approval_mode") != "cli_only":
+        guide["approval_mode"] = "cli_only"
+        for g in guide.get("gates") or []:
+            if g.get("type") == "human_approval":
+                g["effective_mode"] = "cli_only"
+        nxt = str(guide.get("next_command") or "")
+        if "item approve " in nxt and "--via cli" not in nxt:
+            guide["next_command"] = f"{nxt} --via cli"
+    guide["kind"] = "work_item"
+    return guide
+
+
+def _render_item_guide_text(guide: dict[str, Any]) -> str:
+    lines = [
+        f"# Guide — Work Item {guide['item_id']}: {guide['title']}",
+        f"- **Workflow:** `{guide['workflow_id']}` (v{guide['workflow_version']}) | **Status:** `{guide['status']}`",
+    ]
+    stage = guide.get("stage")
+    if stage is None:
+        lines.append("- **Stage:** completed (`done`)")
+        return "\n".join(lines)
+
+    cap_note = f" | **Capability:** `{stage['capability']}`" if stage.get("capability") else ""
+    opt_note = " (optional)" if stage.get("optional") else ""
+    lines.append(
+        f"- **Current Stage:** `{stage['id']}` — {stage['name']}{opt_note} | **Actor:** `{stage['actor']}`{cap_note}"
+    )
+    if stage.get("description"):
+        lines.append(f"- **Objective:** {stage['description']}")
+
+    artifacts = guide.get("required_artifacts") or []
+    if artifacts:
+        lines.append("\n## Required Artifacts")
+        for art in artifacts:
+            lines.append(f"- `{art['uri']}`")
+
+    gates = guide.get("gates") or []
+    if gates:
+        lines.append("\n## Stage Gates")
+        for g in gates:
+            extra = ""
+            if g.get("type") == "human_approval":
+                extra = f" (mode={g.get('effective_mode') or guide.get('approval_mode')}, approved={g.get('approved', False)})"
+            elif g.get("resolved_artifact"):
+                extra = f" -> `{g['resolved_artifact']['uri']}`"
+            elif g.get("resolved_command"):
+                extra = f" -> `{g['resolved_command']}`"
+            lines.append(f"- `{g['type']}`{extra}")
+
+    sg = guide.get("scope_guard")
+    if sg and sg.get("checklist"):
+        lines.append("\n## Scope Guard Checklist")
+        for check in sg["checklist"]:
+            lines.append(f"- {check}")
+
+    if guide.get("next_command"):
+        lines.append(f"\n## Next Command\n`{guide['next_command']}`")
+    return "\n".join(lines)
+
+
+def _render_task_guide_text(guide: dict[str, Any]) -> str:
+    lines = [
+        f"# Guide — Task {guide['task_id']}: {guide['title']}",
+        f"- **Phase:** `{guide['phase']}` | **Kind:** `{guide['task_kind']}` | **Status:** `{guide['status']}`",
+        f"- **Capability:** `{guide['capability']}` (effort: `{guide['effort']}`) | **Attempt:** `{guide['attempt']}/{guide['max_attempts']}`",
+    ]
+    if guide.get("plan_doc"):
+        lines.append(f"- **Plan Doc:** `{guide['plan_doc']}`")
+    if guide.get("unmet_dependencies"):
+        lines.append(f"- **Unmet Dependencies:** {', '.join(guide['unmet_dependencies'])}")
+    if guide.get("lease"):
+        lease = guide["lease"]
+        lines.append(
+            f"- **Active Lease:** agent=`{lease.get('agent_id')}`, "
+            f"worktree=`{lease.get('worktree_path') or 'ownership_lock'}`"
+        )
+
+    lines.append("\n## Required Artifacts & Owned Paths")
+    for p in guide.get("owned_paths") or []:
+        lines.append(f"- owned: `{p}`")
+    for p in guide.get("readonly_paths") or []:
+        lines.append(f"- readonly: `{p}`")
+
+    lines.append("\n## Verification Gates & DoD")
+    for c in guide.get("verify_commands") or []:
+        lines.append(f"- verify: `{c}`")
+    for d in guide.get("dod") or []:
+        lines.append(f"- [ ] {d}")
+
+    sg = guide.get("scope_guard")
+    if sg and sg.get("checklist"):
+        lines.append("\n## Scope Guard Checklist")
+        for check in sg["checklist"]:
+            lines.append(f"- {check}")
+
+    if guide.get("next_command"):
+        lines.append(f"\n## Next Command\n`{guide['next_command']}`")
+    return "\n".join(lines)
+
+
+def cmd_guide(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    target_id = args.id
+    lay = resolve_layout(root)
+    wf_store = _workflow_store(root, lay)
+    item_store = _work_item_store(root, layout=lay, wf_store=wf_store)
+
+    # 1. Level 1 WorkItem lookup
+    item = item_store.get_item(target_id)
+    if item is not None:
+        try:
+            wf = wf_store.require_workflow(item.workflow_id, version=item.workflow_version)
+            guide = _build_effective_item_guide(root, item, wf, layout=lay)
+        except wf_core.WorkflowError as exc:
+            print(f"guide error: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(guide, indent=2, ensure_ascii=False))
+        else:
+            print(_render_item_guide_text(guide))
+        return 0
+
+    # 2. Level 2 Task lookup
+    try:
+        with harness_lock(root):
+            state, tasks_doc, _ = load_or_init_state(root)
+    except FileNotFoundError:
+        tasks_doc = {"tasks": []}
+        state = {"tasks": {}}
+
+    tasks_by_id = {t["id"]: t for t in tasks_doc.get("tasks", [])}
+    if target_id not in tasks_by_id:
+        print(f"Unknown work item or task: {target_id}", file=sys.stderr)
+        return 1
+
+    task = tasks_by_id[target_id]
+    ts = state["tasks"].get(target_id, {})
+    status = str(ts.get("status") or "pending")
+    lease = ts.get("lease") if isinstance(ts.get("lease"), dict) else None
+    unmet_deps = [
+        dep for dep in task.get("depends_on", [])
+        if dep in state["tasks"] and not _is_dep_satisfied(state["tasks"][dep], state, tasks_doc)
+    ]
+    lv = ts.get("last_verification") if isinstance(ts.get("last_verification"), dict) else None
+    has_passing_verify = bool(lv and lv.get("passed") and lv.get("attempt") == ts.get("attempt", 1))
+
+    if status == "pending":
+        if unmet_deps:
+            next_cmd = f"# Waiting on dependencies: {', '.join(unmet_deps)}"
+        else:
+            next_cmd = f"{CLI_CMD} claim {target_id} --agent <AGENT>"
+    elif status == "in_progress":
+        agent_id = (lease or {}).get("agent_id") or "<AGENT>"
+        if has_passing_verify:
+            next_cmd = f"{CLI_CMD} complete {target_id} --agent {agent_id} --summary \"<summary>\""
+        else:
+            next_cmd = f"{CLI_CMD} verify {target_id} --agent {agent_id}"
+    elif status == "done":
+        if ts.get("merged_at") or ts.get("merge_commit"):
+            next_cmd = ""
+        else:
+            next_cmd = f"{CLI_CMD} merge {target_id}"
+    elif status == "blocked":
+        next_cmd = f"{CLI_CMD} unblock {target_id}"
+    else:
+        next_cmd = f"{CLI_CMD} status"
+
+    scope_checklist = [
+        "Edit ONLY files matching owned_paths: " + ", ".join(task.get("owned_paths", [])),
+        "Never commit directly to the protected branch or modify files outside owned_paths.",
+        "Run objective verification before claiming completion; prose alone is rejected.",
+    ]
+
+    linked_item = next((it for it in item_store.list_items() if target_id in it.task_ids), None)
+    if linked_item is not None:
+        linked_wf = wf_store.get_workflow(linked_item.workflow_id, version=linked_item.workflow_version)
+        if linked_wf is not None and linked_wf.scope_guard is not None:
+            sg = linked_wf.scope_guard
+            if sg.forbid_categories:
+                scope_checklist.append(
+                    f"Linked workflow '{linked_wf.workflow_id}' forbids: {', '.join(sg.forbid_categories)}"
+                )
+            if sg.promote_to:
+                scope_checklist.append(
+                    f"If scope expands, run: {CLI_CMD} item reclassify {linked_item.item_id} "
+                    f"--to {sg.promote_to} --reason \"<why>\""
+                )
+
+    gates = [
+        {"type": "owned_paths_boundary", "paths": list(task.get("owned_paths", []))},
+        *[{"type": "command", "command": c} for c in task.get("verify_commands", [])],
+        {"type": "receipt_valid", "passed": has_passing_verify},
+    ]
+
+    task_guide: dict[str, Any] = {
+        "kind": "task",
+        "task_id": target_id,
+        "title": task["title"],
+        "phase": task.get("phase", ""),
+        "task_kind": task.get("kind", "feature"),
+        "status": status,
+        "attempt": int(ts.get("attempt", 1)),
+        "max_attempts": int(task.get("max_attempts", 3)),
+        "capability": ts.get("current_capability") or task.get("capability") or "L3",
+        "effort": ts.get("current_effort") or task.get("effort") or "medium",
+        "plan_doc": task.get("plan_doc", ""),
+        "owned_paths": list(task.get("owned_paths", [])),
+        "readonly_paths": list(task.get("readonly_paths", [])),
+        "exclusive_resources": list(task.get("exclusive_resources", [])),
+        "depends_on": list(task.get("depends_on", [])),
+        "unmet_dependencies": unmet_deps,
+        "verify_commands": list(task.get("verify_commands", [])),
+        "dod": list(task.get("dod", [])),
+        "lease": lease,
+        "required_artifacts": [task["plan_doc"]] if task.get("plan_doc") else [],
+        "gates": gates,
+        "scope_guard": {
+            "checklist": scope_checklist,
+            "linked_item_id": linked_item.item_id if linked_item is not None else None,
+        },
+        "next_command": next_cmd,
+        "summary": (
+            f"Task {target_id} ('{task['title']}') status={status}, "
+            f"capability={ts.get('current_capability') or task.get('capability') or 'L3'}. "
+            f"Next command: {next_cmd or 'none (already merged)'}"
+        ),
+    }
+
+    if args.json:
+        print(json.dumps(task_guide, indent=2, ensure_ascii=False))
+    else:
+        print(_render_task_guide_text(task_guide))
+    return 0
+
+
+def _prompt_choice(label: str, choices: list[str], default: str) -> str:
+    try:
+        raw = input(f"{label} [{'/'.join(choices)}] (default: {default}): ").strip()
+    except EOFError:
+        return default
+    if not raw:
+        return default
+    if raw in choices:
+        return raw
+    print(f"Invalid choice '{raw}'; keeping default '{default}'.", file=sys.stderr)
+    return default
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    from agent_harness.bootstrap import bootstrap_project
+
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+
+    # Phase 1: Read-only repository inspection
+    inspection = inspect_core.inspect_repository(root)
+    recs = inspection.get("recommendations") or {}
+    ci_providers = (inspection.get("ci") or {}).get("providers") or []
+    existing_lay = resolve_layout(root)
+
+    interactive = (not args.non_interactive) and (not args.json) and sys.stdin.isatty()
+    available_presets = wf_diagram_core.list_workflow_presets()
+
+    # Resolve storage profile
+    if args.profile:
+        selected_profile = args.profile
+        profile_source = "explicit_flag"
+    elif existing_lay is not None and not args.reconfigure:
+        selected_profile = existing_lay.profile
+        profile_source = "existing_config"
+    else:
+        selected_profile = str(recs.get("storage_profile") or "in-repo-tracked")
+        profile_source = "inspection_recommendation"
+
+    # Resolve workflow preset
+    if args.preset:
+        selected_preset = args.preset
+        preset_source = "explicit_flag"
+    else:
+        selected_preset = "dev-standard" if "dev-standard" in available_presets else (available_presets[0] if available_presets else "minimal")
+        preset_source = "recommended_default"
+
+    # Resolve enforcement mode
+    if args.enforcement:
+        selected_enforcement = args.enforcement
+        enforcement_source = "explicit_flag"
+    else:
+        selected_enforcement = str(recs.get("enforcement") or "strict")
+        enforcement_source = "inspection_recommendation"
+
+    # Resolve human approval mode
+    if args.approval_mode:
+        selected_approval_mode = args.approval_mode
+        approval_source = "explicit_flag"
+    else:
+        selected_approval_mode = "chat_or_cli"
+        approval_source = "default"
+
+    if interactive:
+        if not args.profile:
+            selected_profile = _prompt_choice("Storage profile", list(layout_core.STORAGE_PROFILES), selected_profile)
+            profile_source = "interactive_prompt"
+        if not args.preset and available_presets:
+            selected_preset = _prompt_choice("Workflow preset", available_presets, selected_preset)
+            preset_source = "interactive_prompt"
+        if not args.enforcement:
+            selected_enforcement = _prompt_choice("Governance enforcement", list(layout_core.ENFORCEMENT_MODES), selected_enforcement)
+            enforcement_source = "interactive_prompt"
+        if not args.approval_mode:
+            selected_approval_mode = _prompt_choice("Human approval mode", list(wf_core.VALID_APPROVAL_MODES), selected_approval_mode)
+            approval_source = "interactive_prompt"
+
+    # Validate & load preset before mutating anything
+    try:
+        preset_wf = wf_diagram_core.load_workflow_preset(selected_preset)
+    except wf_core.WorkflowError as exc:
+        print(f"setup error: {exc}", file=sys.stderr)
+        return 2
+
+    preset_delivery, preset_verification = _extract_workflow_delivery_verification(preset_wf)
+
+    # Resolve delivery & verification explicitly (never silently hidden!)
+    if args.delivery:
+        selected_delivery = args.delivery
+        delivery_source = "explicit_flag"
+    else:
+        selected_delivery = preset_delivery or ("pull-request" if ci_providers else "local-merge")
+        delivery_source = "preset_default" if preset_delivery else "inspection_recommendation"
+
+    if args.verification:
+        selected_verification = args.verification
+        verification_source = "explicit_flag"
+    else:
+        selected_verification = preset_verification or ("hybrid" if ci_providers else "local")
+        verification_source = "preset_default" if preset_verification else "inspection_recommendation"
+
+    if interactive:
+        if not args.delivery:
+            selected_delivery = _prompt_choice("Delivery strategy", list(VALID_DELIVERY_STRATEGIES), selected_delivery)
+            delivery_source = "interactive_prompt"
+        if not args.verification:
+            selected_verification = _prompt_choice("Verification mode", list(VALID_VERIFICATION_MODES), selected_verification)
+            verification_source = "interactive_prompt"
+
+    # Phase 2: Bootstrap / apply configuration + workflow preset + WORKFLOW.md
+    try:
+        boot_result = bootstrap_project(
+            root,
+            preset="auto",
+            profile=selected_profile,
+            enforcement=selected_enforcement,
+            force=bool(args.reconfigure),
+            respect_existing_hooks=True,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"setup error: {exc}", file=sys.stderr)
+        return 2
+
+    _STATE_DIR_CACHE.clear()
+    lay = resolve_layout(root)
+    if lay is None:
+        cfg_data = load_json(pathlib.Path(boot_result["layout"]["config_path"]))
+        lay = layout_core.layout_from_config(root, cfg_data, config_path=boot_result["layout"]["config_path"])
+
+    # Apply workflow delivery/verification choices onto the workflow definition
+    configured_wf = _apply_delivery_verification_to_workflow(
+        preset_wf,
+        delivery_strategy=selected_delivery if (args.delivery or preset_delivery != selected_delivery) else None,
+        verification_mode=selected_verification if (args.verification or preset_verification != selected_verification) else None,
+    )
+
+    wf_store = wf_core.WorkflowStore.from_layout(lay)
+    existing_wf = wf_store.get_workflow(configured_wf.workflow_id)
+    if existing_wf is None:
+        active_wf = wf_store.add_workflow(configured_wf)
+    elif args.reconfigure:
+        active_wf = wf_store.edit_workflow(configured_wf.workflow_id, new_definition=configured_wf)
+    else:
+        active_wf = existing_wf
+
+    # Persist v2 setup preferences into config.json (and governance.json enforcement)
+    cfg_path = lay.config_path
+    cfg_doc = load_json(cfg_path) if cfg_path.is_file() else dict(lay.config)
+    cfg_doc["human_approval"] = {"mode": selected_approval_mode}
+    cfg_doc["default_workflow"] = active_wf.workflow_id
+    cfg_doc["delivery"] = {
+        "strategy": selected_delivery,
+        "merge_owner": "harness" if selected_delivery == "local-merge" else "human",
+        "dependent_policy": "wait_for_merge",
+    }
+    cfg_doc["verification"] = {
+        "mode": selected_verification,
+    }
+    gov_cfg = dict(cfg_doc.get("governance") or {})
+    gov_cfg["enforcement"] = selected_enforcement
+    cfg_doc["governance"] = gov_cfg
+    atomic_write_json(cfg_path, cfg_doc)
+
+    if lay.governance_path.is_file():
+        gov_doc = load_json(lay.governance_path)
+        if isinstance(gov_doc, dict) and gov_doc.get("enforcement") != selected_enforcement:
+            gov_doc["enforcement"] = selected_enforcement
+            atomic_write_json(lay.governance_path, gov_doc)
+
+    _STATE_DIR_CACHE.clear()
+    lay = resolve_layout(root) or layout_core.layout_from_config(root, cfg_doc, config_path=cfg_path)
+
+    # Generate Mermaid preview and write WORKFLOW.md cleanly according to storage profile (never polluting git in stealth mode!)
+    mermaid_preview = wf_diagram_core.compile_mermaid(active_wf)
+    workflow_md_text = wf_diagram_core.render_workflow_markdown(active_wf)
+    workflow_md_path = (lay.harness_home / "WORKFLOW.md") if lay.is_stealth else (lay.docs_dir / "WORKFLOW.md")
+    atomic_write_text(workflow_md_path, workflow_md_text)
+
+    with contextlib.suppress(OSError):
+        append_event(
+            root,
+            "HARNESS_SETUP_COMPLETED",
+            {
+                "profile": selected_profile,
+                "preset": selected_preset,
+                "workflow_id": active_wf.workflow_id,
+                "workflow_version": active_wf.version,
+                "enforcement": selected_enforcement,
+                "approval_mode": selected_approval_mode,
+                "delivery_strategy": selected_delivery,
+                "verification_mode": selected_verification,
+                "reconfigured": bool(args.reconfigure),
+                "workflow_md_path": str(workflow_md_path),
+            },
+            now=now,
+        )
+
+    explicit_notices: list[str] = []
+    if delivery_source != "explicit_flag":
+        explicit_notices.append(
+            f"Delivery strategy set to '{selected_delivery}' ({delivery_source}); "
+            f"pass --delivery <local-merge|pull-request|branch-only> --reconfigure to change."
+        )
+    if verification_source != "explicit_flag":
+        explicit_notices.append(
+            f"Verification mode set to '{selected_verification}' ({verification_source}); "
+            f"pass --verification <local|ci|hybrid> --reconfigure to change."
+        )
+
+    result = {
+        "configured": True,
+        "reconfigured": bool(args.reconfigure),
+        "phase1_inspection": inspection,
+        "phase2_choices": {
+            "storage_profile": {"value": selected_profile, "source": profile_source},
+            "workflow_preset": {"value": selected_preset, "source": preset_source},
+            "enforcement": {"value": selected_enforcement, "source": enforcement_source},
+            "approval_mode": {"value": selected_approval_mode, "source": approval_source},
+            "delivery": {"strategy": selected_delivery, "source": delivery_source},
+            "verification": {"mode": selected_verification, "source": verification_source},
+        },
+        "explicit_notices": explicit_notices,
+        "workflow": {
+            "workflow_id": active_wf.workflow_id,
+            "version": active_wf.version,
+            "stages": list(active_wf.stage_ids()),
+            "path": str(wf_store.workflow_path(active_wf.workflow_id)),
+        },
+        "workflow_md_path": str(workflow_md_path),
+        "mermaid_preview": mermaid_preview,
+        "bootstrap": boot_result,
+        "layout": lay.to_dict(),
+    }
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        stacks_str = ", ".join((inspection.get("stacks") or {}).get("detected") or ["generic"])
+        lines = [
+            "Agent Harness Two-Phase Setup Complete",
+            "Phase 1 — Repository Inspection:",
+            f"  Repo age:        {inspection.get('repo_age_profile', 'greenfield')} ({inspection.get('commit_count', 0)} commit(s))",
+            f"  Stacks:          {stacks_str}",
+            f"  CI detected:     {', '.join(ci_providers) if ci_providers else 'none'}",
+            "Phase 2 — Applied Configuration (Explicit Choices):",
+            f"  Storage profile: {selected_profile} ({profile_source}){' [stealth]' if lay.is_stealth else ''}",
+            f"  Workflow preset: {active_wf.workflow_id} v{active_wf.version} ({preset_source})",
+            f"  Enforcement:     {selected_enforcement} ({enforcement_source})",
+            f"  Approval mode:   {selected_approval_mode} ({approval_source})",
+            f"  Delivery:        {selected_delivery} ({delivery_source})",
+            f"  Verification:    {selected_verification} ({verification_source})",
+            f"  WORKFLOW.md:     {workflow_md_path}",
+        ]
+        if explicit_notices:
+            lines.append("Notices:")
+            for note in explicit_notices:
+                lines.append(f"  - {note}")
+        lines.extend(["", "Mermaid Workflow Preview:", "```mermaid", mermaid_preview.rstrip("\n"), "```"])
+        print("\n".join(lines))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=CLI_CMD,
@@ -4404,6 +5991,146 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_inspect = sub.add_parser("inspect", help="Read-only repository inspection (stacks, CI, hooks, agent docs, recommendations)")
     p_inspect.add_argument("--json", action="store_true", help="Output structured JSON report")
+
+    p_setup = sub.add_parser("setup", help="Two-phase repository setup (inspect -> configure profile, workflow preset, delivery, verification, WORKFLOW.md)")
+    p_setup.add_argument("--profile", choices=list(layout_core.STORAGE_PROFILES), default=None,
+                         help="Storage profile (default: inspection recommendation)")
+    p_setup.add_argument("--preset", default=None,
+                         help="Workflow preset name (e.g. minimal, dev-standard, product-full, hybrid-research)")
+    p_setup.add_argument("--enforcement", choices=list(layout_core.ENFORCEMENT_MODES), default=None,
+                         help="Governance enforcement mode: advisory, scoped, strict")
+    p_setup.add_argument("--approval-mode", choices=list(wf_core.VALID_APPROVAL_MODES), default=None,
+                         help="Human approval mode: chat_or_cli or cli_only")
+    p_setup.add_argument("--delivery", choices=list(VALID_DELIVERY_STRATEGIES), default=None,
+                         help="Explicit delivery strategy: local-merge, pull-request, or branch-only")
+    p_setup.add_argument("--verification", choices=list(VALID_VERIFICATION_MODES), default=None,
+                         help="Explicit verification mode: local, ci, or hybrid")
+    p_setup.add_argument("--reconfigure", action="store_true", help="Reconfigure existing harness settings and workflow")
+    p_setup.add_argument("--non-interactive", action="store_true", help="Run non-interactively without prompting stdin")
+    p_setup.add_argument("--json", action="store_true", help="Output structured JSON setup report")
+
+    p_wf = sub.add_parser("workflow", help="Manage declarative versioned workflows, Mermaid diagrams, and insights")
+    wf_sub = p_wf.add_subparsers(dest="workflow_command", required=True)
+
+    p_wf_list = wf_sub.add_parser("list", help="List registered workflows and available bundled presets")
+    p_wf_list.add_argument("--json", action="store_true", help="Output structured JSON list")
+
+    p_wf_show = wf_sub.add_parser("show", help="Show a workflow definition (active or historical version)")
+    p_wf_show.add_argument("workflow_id", help="Workflow identifier")
+    p_wf_show.add_argument("--version", type=int, default=None, help="Historical version number to inspect")
+    p_wf_show.add_argument("--json", action="store_true", help="Output structured JSON definition")
+
+    p_wf_add = wf_sub.add_parser("add", help="Register a new workflow from a bundled preset or JSON file")
+    p_wf_add.add_argument("workflow_id", help="Workflow identifier to create")
+    p_wf_add.add_argument("--preset", default=None, help="Bundled workflow preset name")
+    p_wf_add.add_argument("--from-file", default=None, help="Path to a workflow JSON file")
+    p_wf_add.add_argument("--overwrite", action="store_true", help="Overwrite an existing workflow definition")
+    p_wf_add.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_wf_edit = wf_sub.add_parser("edit", help="Evolve an existing workflow (auto-bumps version and preserves history)")
+    p_wf_edit.add_argument("workflow_id", help="Workflow identifier to edit")
+    p_wf_edit.add_argument("--add-stage", default=None, help="New stage ID to insert")
+    p_wf_edit.add_argument("--name", default=None, help="Display name for --add-stage")
+    p_wf_edit.add_argument("--actor", choices=list(wf_core.VALID_ACTORS), default="orchestrator",
+                           help="Actor for --add-stage (default: orchestrator)")
+    p_wf_edit.add_argument("--mode", choices=list(wf_core.VALID_STAGE_MODES), default="interactive",
+                           help="Stage execution mode for --add-stage (default: interactive)")
+    p_wf_edit.add_argument("--capability", choices=list(cap.CAPABILITY_LEVELS), default=None,
+                           help="Semantic capability level for --add-stage (L1..L5)")
+    p_wf_edit.add_argument("--after", default=None, help="Insert --add-stage after this stage ID")
+    p_wf_edit.add_argument("--before", default=None, help="Insert --add-stage before this stage ID")
+    p_wf_edit.add_argument("--optional", action="store_true", help="Mark --add-stage as optional/skippable")
+    p_wf_edit.add_argument("--artifact", action="append", default=[], help="Required artifact URI for --add-stage (repeatable)")
+    p_wf_edit.add_argument("--gate", action="append", default=[], help="Stage gate spec for --add-stage (repeatable)")
+    p_wf_edit.add_argument("--on-reject", default=None, help="Rejection target stage ID for --add-stage")
+    p_wf_edit.add_argument("--remove-stage", default=None, help="Stage ID to remove")
+    p_wf_edit.add_argument("--set-delivery", default=None,
+                           help="Delivery strategy (local-merge, pull-request, branch-only, or JSON object)")
+    p_wf_edit.add_argument("--merge-owner", choices=["human", "harness", "auto"], default=None,
+                           help="Optional merge_owner override paired with --set-delivery")
+    p_wf_edit.add_argument("--dependent-policy", choices=["wait_for_merge", "stacked_pr"], default=None,
+                           help="Optional dependent_policy override paired with --set-delivery")
+    p_wf_edit.add_argument("--set-verification", default=None,
+                           help="Verification mode (local, ci, hybrid, or JSON object)")
+    p_wf_edit.add_argument("--stage", default=None, help="Target stage ID for --set-delivery / --set-verification")
+    p_wf_edit.add_argument("--description", default=None, help="Update workflow description")
+    p_wf_edit.add_argument("--from-file", default=None, help="Replace workflow stages/fields from a JSON file")
+    p_wf_edit.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_wf_mig = wf_sub.add_parser("migrate", help="Apply grandfather or migrate version policy to active work items")
+    p_wf_mig.add_argument("workflow_id", help="Workflow identifier")
+    p_wf_mig.add_argument("--to-version", type=int, required=True, help="Target workflow version number")
+    p_wf_mig.add_argument("--policy", choices=list(wf_core.VALID_MIGRATION_POLICIES), default="grandfather",
+                          help="Migration policy: grandfather (default) or migrate")
+    p_wf_mig.add_argument("--map", action="append", default=[], help="Explicit stage remap old=new (repeatable)")
+    p_wf_mig.add_argument("--include-earlier", choices=["skip", "run"], default="skip",
+                          help="How to handle stages added earlier than current stage: skip (default) or run")
+    p_wf_mig.add_argument("--json", action="store_true", help="Output structured JSON report")
+
+    p_wf_diag = wf_sub.add_parser("diagram", help="Compile a workflow into Mermaid flowchart or WORKFLOW.md (static or --live)")
+    p_wf_diag.add_argument("workflow_id", nargs="?", default=None, help="Workflow identifier (optional if --item or default workflow is set)")
+    p_wf_diag.add_argument("--item", default=None, help="Work item ID for live overlay")
+    p_wf_diag.add_argument("--version", type=int, default=None, help="Specific workflow version to render")
+    p_wf_diag.add_argument("--live", action="store_true", help="Overlay live work-item stage status classes")
+    p_wf_diag.add_argument("--markdown", action="store_true", help="Render full WORKFLOW.md instead of raw Mermaid")
+    p_wf_diag.add_argument("--out", default=None, help="Write rendered diagram or WORKFLOW.md to path")
+
+    p_wf_ins = wf_sub.add_parser("insights", help="Analyze local events and items for advisory workflow suggestions")
+    p_wf_ins.add_argument("--min-occurrences", type=int, default=3, help="Minimum pattern occurrences to report (default: 3)")
+    p_wf_ins.add_argument("--json", action="store_true", help="Output structured JSON report")
+
+    p_item = sub.add_parser("item", help="Manage optional Level 1 tracked work items across workflow stages")
+    item_sub = p_item.add_subparsers(dest="item_command", required=True)
+
+    p_item_start = item_sub.add_parser("start", help="Start a Level 1 work item on an explicit or auto-classified workflow")
+    p_item_start.add_argument("--title", required=True, help="Work item title")
+    p_item_start.add_argument("--workflow", default=None, help="Explicit workflow ID")
+    p_item_start.add_argument("--auto", action="store_true", help="Auto-classify the best matching workflow from title/request")
+    p_item_start.add_argument("--request", default="", help="Original user request for classification and traceability")
+    p_item_start.add_argument("--id", default=None, help="Explicit work item ID (default: next I<n>)")
+    p_item_start.add_argument("--actor", default="orchestrator", help="Actor starting the work item (default: orchestrator)")
+    p_item_start.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_item_show = item_sub.add_parser("show", help="Show detailed state of a Level 1 work item")
+    p_item_show.add_argument("item_id", help="Work item ID")
+    p_item_show.add_argument("--json", action="store_true", help="Output structured JSON state")
+
+    p_item_list = item_sub.add_parser("list", help="List all Level 1 work items")
+    p_item_list.add_argument("--json", action="store_true", help="Output structured JSON list")
+
+    p_item_adv = item_sub.add_parser("advance", help="Evaluate stage gates and advance a work item to the next stage")
+    p_item_adv.add_argument("item_id", help="Work item ID")
+    p_item_adv.add_argument("--actor", default="orchestrator", help="Actor advancing the stage (default: orchestrator)")
+    p_item_adv.add_argument("--skip", action="store_true", help="Skip current optional/skippable stage")
+    p_item_adv.add_argument("--skip-reason", default="", help="Audited reason when skipping an optional stage")
+    p_item_adv.add_argument("--attest", action="append", default=[],
+                            help="Record artifact attestation formatted as <uri>=<summary> (repeatable)")
+    p_item_adv.add_argument("--json", action="store_true", help="Output structured JSON transition result")
+
+    p_item_appr = item_sub.add_parser("approve", help="Record human approval for a work item's current stage")
+    p_item_appr.add_argument("item_id", help="Work item ID")
+    p_item_appr.add_argument("--via", choices=list(wf_core.VALID_APPROVAL_CHANNELS), default="cli",
+                             help="Approval channel: cli or chat (enforces human_approval.mode)")
+    p_item_appr.add_argument("--actor", default="human", help="Approving actor name (default: human)")
+    p_item_appr.add_argument("--note", default="", help="Optional approval note")
+    p_item_appr.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_item_rej = item_sub.add_parser("reject", help="Reject a work item's current stage and transition to on_reject")
+    p_item_rej.add_argument("item_id", help="Work item ID")
+    p_item_rej.add_argument("--reason", required=True, help="Reason for rejection")
+    p_item_rej.add_argument("--actor", default="human", help="Rejecting actor name (default: human)")
+    p_item_rej.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_item_rec = item_sub.add_parser("reclassify", help="Reclassify a work item to another workflow preserving context")
+    p_item_rec.add_argument("item_id", help="Work item ID")
+    p_item_rec.add_argument("--to", required=True, help="Target workflow ID")
+    p_item_rec.add_argument("--reason", required=True, help="Reason for reclassification")
+    p_item_rec.add_argument("--actor", default="orchestrator", help="Actor reclassifying the item (default: orchestrator)")
+    p_item_rec.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_guide = sub.add_parser("guide", help="Render a dynamic AI agent brief for a Level 1 WorkItem or Level 2 Task")
+    p_guide.add_argument("id", help="WorkItem ID (e.g. I01) or Task ID (e.g. T01)")
+    p_guide.add_argument("--json", action="store_true", help="Output structured JSON guide")
 
     p_doctor = sub.add_parser("doctor", help="Run live environment diagnostics (runtime, storage/stealth leaks, hooks, worktrees)")
     p_doctor.add_argument("--json", action="store_true", help="Output structured JSON report")
@@ -4600,6 +6327,10 @@ def main(argv: list[str] | None = None) -> int:
     dispatch = {
         "bootstrap": cmd_bootstrap,
         "inspect": cmd_inspect,
+        "setup": cmd_setup,
+        "workflow": cmd_workflow,
+        "item": cmd_item,
+        "guide": cmd_guide,
         "doctor": cmd_doctor,
         "storage": cmd_storage,
         "worktree": cmd_worktree,

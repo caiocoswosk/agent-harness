@@ -1160,5 +1160,455 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         self.assertIn("`opus`", st.stdout)
 
 
+class TestV207WorkflowsItemsGuideAndSetupCli(unittest.TestCase):
+    """V2-07: End-to-end CLI tests for workflow, item, guide, approval modes, reclassify, and two-phase setup."""
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="agent-harness-v207-")).resolve()
+        self.xdg_cfg = self.tmp / "xdg_config"
+        self.xdg_data = self.tmp / "xdg_data"
+        self.fake_home = self.tmp / "fake_home"
+        self.xdg_cfg.mkdir()
+        self.xdg_data.mkdir()
+        self.fake_home.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _iso_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        base = {
+            "XDG_CONFIG_HOME": str(self.xdg_cfg),
+            "XDG_DATA_HOME": str(self.xdg_data),
+            "HOME": str(self.fake_home),
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        if extra:
+            base.update(extra)
+        return _cli_env(base)
+
+    def _git(self, cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            env=self._iso_env(),
+        )
+
+    def _cli(self, root: pathlib.Path, *args: str, now: str | None = None) -> subprocess.CompletedProcess[str]:
+        cmd = [*CLI_CMD, "--root", str(root)]
+        if now:
+            cmd.extend(["--now", now])
+        cmd.extend(args)
+        return subprocess.run(cmd, capture_output=True, text=True, env=self._iso_env())
+
+    def _init_repo(self, name: str, *, with_ci: bool = False) -> pathlib.Path:
+        repo = self.tmp / name
+        repo.mkdir()
+        self.assertEqual(self._git(repo, "init", "-q", "-b", "main").returncode, 0)
+        (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        if with_ci:
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text("name: CI\non: [push]\n", encoding="utf-8")
+        self.assertEqual(self._git(repo, "add", ".").returncode, 0)
+        self.assertEqual(self._git(repo, "commit", "-q", "-m", "initial commit").returncode, 0)
+        return repo
+
+    def test_workflow_crud_edit_migrate_diagram_live_and_insights(self) -> None:
+        repo = self._init_repo("wf-crud-repo")
+
+        # Initial setup using tracked profile + dev-standard preset
+        setup_res = self._cli(
+            repo, "setup",
+            "--profile", "in-repo-tracked",
+            "--preset", "dev-standard",
+            "--enforcement", "strict",
+            "--approval-mode", "chat_or_cli",
+            "--delivery", "pull-request",
+            "--verification", "local",
+            "--non-interactive",
+            "--json",
+        )
+        self.assertEqual(setup_res.returncode, 0, msg=setup_res.stderr)
+
+        # workflow list
+        lst = self._cli(repo, "workflow", "list", "--json")
+        self.assertEqual(lst.returncode, 0, msg=lst.stderr)
+        lst_data = json.loads(lst.stdout)
+        self.assertEqual([w["workflow_id"] for w in lst_data["workflows"]], ["dev-standard"])
+        self.assertIn("product-full", lst_data["presets"])
+
+        # workflow add via preset and via --from-file
+        add_pf = self._cli(repo, "workflow", "add", "feature", "--preset", "product-full", "--json")
+        self.assertEqual(add_pf.returncode, 0, msg=add_pf.stderr)
+        self.assertEqual(json.loads(add_pf.stdout)["workflow_id"], "feature")
+
+        custom_json = self.tmp / "custom_wf.json"
+        custom_json.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "workflow_id": "ignored-id",
+                    "version": 1,
+                    "description": "Custom 2-stage flow",
+                    "applies_to": ["custom"],
+                    "stages": [
+                        {"id": "draft", "name": "Draft", "actor": "orchestrator", "next": "review"},
+                        {
+                            "id": "review",
+                            "name": "Review",
+                            "actor": "human",
+                            "optional": True,
+                            "next": "done",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        add_file = self._cli(repo, "workflow", "add", "custom-flow", "--from-file", str(custom_json), "--json")
+        self.assertEqual(add_file.returncode, 0, msg=add_file.stderr)
+        self.assertEqual(json.loads(add_file.stdout)["workflow_id"], "custom-flow")
+
+        # Start an item on custom-flow v1 before editing so we can test grandfather + migrate
+        st_item = self._cli(
+            repo, "item", "start",
+            "--id", "I01",
+            "--title", "Custom item 1",
+            "--workflow", "custom-flow",
+            "--json",
+        )
+        self.assertEqual(st_item.returncode, 0, msg=st_item.stderr)
+
+        # workflow edit: add stage, set delivery & verification -> bumps v1 -> v2
+        ed1 = self._cli(
+            repo, "workflow", "edit", "custom-flow",
+            "--add-stage", "qa_check",
+            "--name", "QA Check",
+            "--actor", "worker",
+            "--after", "draft",
+            "--set-delivery", "branch-only",
+            "--set-verification", "hybrid",
+            "--json",
+        )
+        self.assertEqual(ed1.returncode, 0, msg=ed1.stderr)
+        ed1_data = json.loads(ed1.stdout)
+        self.assertEqual(ed1_data["previous_version"], 1)
+        self.assertEqual(ed1_data["version"], 2)
+        self.assertEqual(ed1_data["active_items_on_previous_versions"], ["I01"])
+        self.assertEqual([s["id"] for s in ed1_data["workflow"]["stages"]], ["draft", "qa_check", "review"])
+
+        # workflow show --version 1 still returns immutable v1 snapshot
+        show_v1 = self._cli(repo, "workflow", "show", "custom-flow", "--version", "1", "--json")
+        self.assertEqual(show_v1.returncode, 0, msg=show_v1.stderr)
+        show_v1_data = json.loads(show_v1.stdout)
+        self.assertEqual(show_v1_data["version"], 1)
+        self.assertEqual(show_v1_data["available_versions"], [1, 2])
+        self.assertEqual([s["id"] for s in show_v1_data["stages"]], ["draft", "review"])
+
+        # workflow edit --remove-stage -> bumps v2 -> v3 (removing 'draft' so migrate tests --map)
+        ed2 = self._cli(repo, "workflow", "edit", "custom-flow", "--remove-stage", "draft", "--json")
+        self.assertEqual(ed2.returncode, 0, msg=ed2.stderr)
+        self.assertEqual(json.loads(ed2.stdout)["version"], 3)
+
+        # workflow migrate with --policy grandfather keeps I01 on v1
+        mig_gf = self._cli(
+            repo, "workflow", "migrate", "custom-flow",
+            "--to-version", "3",
+            "--policy", "grandfather",
+            "--json",
+        )
+        self.assertEqual(mig_gf.returncode, 0, msg=mig_gf.stderr)
+        gf_data = json.loads(mig_gf.stdout)
+        self.assertEqual(gf_data["grandfathered"], ["I01"])
+        self.assertEqual(gf_data["migrated"], [])
+
+        # workflow migrate with --policy migrate and explicit --map draft=qa_check moves I01 to v3
+        mig_do = self._cli(
+            repo, "workflow", "migrate", "custom-flow",
+            "--to-version", "3",
+            "--policy", "migrate",
+            "--map", "draft=qa_check",
+            "--include-earlier", "skip",
+            "--json",
+        )
+        self.assertEqual(mig_do.returncode, 0, msg=mig_do.stderr)
+        mig_data = json.loads(mig_do.stdout)
+        self.assertEqual(mig_data["migrated"], ["I01"])
+
+        # Advance I01 past qa_check, then test workflow diagram --live + --out
+        adv1 = self._cli(repo, "item", "advance", "I01", "--json")
+        self.assertEqual(adv1.returncode, 0, msg=adv1.stderr)
+        self.assertEqual(json.loads(adv1.stdout)["to_stage"], "review")
+
+        diag_live = self._cli(repo, "workflow", "diagram", "custom-flow", "--item", "I01", "--live")
+        self.assertEqual(diag_live.returncode, 0, msg=diag_live.stderr)
+        self.assertIn("flowchart TD", diag_live.stdout)
+        self.assertIn(":::done", diag_live.stdout)
+        self.assertIn(":::active", diag_live.stdout)
+        self.assertIn("classDef active", diag_live.stdout)
+
+        out_md = repo / "docs" / "CUSTOM_WF.md"
+        diag_out = self._cli(
+            repo, "workflow", "diagram", "custom-flow", "--item", "I01", "--live", "--out", str(out_md),
+        )
+        self.assertEqual(diag_out.returncode, 0, msg=diag_out.stderr)
+        self.assertTrue(out_md.is_file())
+        md_text = out_md.read_text(encoding="utf-8")
+        self.assertIn("```mermaid", md_text)
+        self.assertIn("Live Work Item Status", md_text)
+
+        # Skip optional 'review' stage twice across 2 items to trigger workflow insights
+        sk1 = self._cli(repo, "item", "advance", "I01", "--skip", "--skip-reason", "trivial", "--json")
+        self.assertEqual(sk1.returncode, 0, msg=sk1.stderr)
+        self.assertTrue(json.loads(sk1.stdout)["skipped"])
+
+        self.assertEqual(
+            self._cli(repo, "item", "start", "--id", "I02", "--title", "Custom 2", "--workflow", "custom-flow").returncode,
+            0,
+        )
+        self.assertEqual(self._cli(repo, "item", "advance", "I02").returncode, 0)
+        self.assertEqual(self._cli(repo, "item", "advance", "I02", "--skip", "--skip-reason", "trivial").returncode, 0)
+
+        ins = self._cli(repo, "workflow", "insights", "--min-occurrences", "2", "--json")
+        self.assertEqual(ins.returncode, 0, msg=ins.stderr)
+        ins_data = json.loads(ins.stdout)
+        self.assertFalse(ins_data["mutated"])
+        self.assertGreaterEqual(ins_data["counts"]["skipped_stage"], 1)
+        self.assertEqual(ins_data["suggestions"][0]["stage_id"], "review")
+
+    def test_item_auto_advance_attest_approve_modes_reject_reclassify_and_guide(self) -> None:
+        repo = self._init_repo("item-lifecycle-repo")
+
+        # Setup with chat_or_cli approval mode first
+        self.assertEqual(
+            self._cli(
+                repo, "setup",
+                "--profile", "in-repo-tracked",
+                "--preset", "dev-standard",
+                "--approval-mode", "chat_or_cli",
+                "--non-interactive",
+                "--json",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self._cli(repo, "workflow", "add", "product-full", "--preset", "product-full", "--json").returncode,
+            0,
+        )
+        self.assertEqual(
+            self._cli(repo, "workflow", "add", "hybrid-research", "--preset", "hybrid-research", "--json").returncode,
+            0,
+        )
+
+        # 1. item start --auto classifies bugfix request -> dev-standard
+        auto_bug = self._cli(
+            repo, "item", "start",
+            "--id", "F01",
+            "--title", "Fix login crash bug",
+            "--request", "Urgent bugfix for regression crash in login handler",
+            "--auto",
+            "--json",
+        )
+        self.assertEqual(auto_bug.returncode, 0, msg=auto_bug.stderr)
+        auto_data = json.loads(auto_bug.stdout)
+        self.assertEqual(auto_data["item"]["workflow_id"], "dev-standard")
+        self.assertEqual(auto_data["classification"]["workflow_id"], "dev-standard")
+
+        # guide <ITEM_ID> renders WorkItem brief including scope_guard checklist
+        g_item_json = self._cli(repo, "guide", "F01", "--json")
+        self.assertEqual(g_item_json.returncode, 0, msg=g_item_json.stderr)
+        g_item = json.loads(g_item_json.stdout)
+        self.assertEqual(g_item["kind"], "work_item")
+        self.assertEqual(g_item["stage"]["id"], "triage")
+        self.assertTrue(g_item["scope_guard"]["checklist"])
+        self.assertIn("item advance F01", g_item["next_command"])
+
+        g_item_txt = self._cli(repo, "guide", "F01")
+        self.assertEqual(g_item_txt.returncode, 0, msg=g_item_txt.stderr)
+        self.assertIn("Scope Guard Checklist", g_item_txt.stdout)
+
+        # Advancing triage fails before plan file exists, passes once plan file exists
+        fail_adv = self._cli(repo, "item", "advance", "F01", "--json")
+        self.assertEqual(fail_adv.returncode, 1)
+        self.assertFalse(json.loads(fail_adv.stdout)["advanced"])
+
+        plan_file = repo / "docs" / "plans" / "F01.md"
+        plan_file.parent.mkdir(parents=True, exist_ok=True)
+        plan_file.write_text("# Plan F01\n", encoding="utf-8")
+        ok_adv = self._cli(repo, "item", "advance", "F01", "--json")
+        self.assertEqual(ok_adv.returncode, 0, msg=ok_adv.stderr)
+        self.assertEqual(json.loads(ok_adv.stdout)["to_stage"], "plan_tasks")
+
+        # 2. Reclassify F01 from dev-standard -> product-full preserving completed context & inserting missing stages
+        reclass = self._cli(
+            repo, "item", "reclassify", "F01",
+            "--to", "product-full",
+            "--reason", "Fix requires breaking public API and UX redesign",
+            "--json",
+        )
+        self.assertEqual(reclass.returncode, 0, msg=reclass.stderr)
+        rec_data = json.loads(reclass.stdout)
+        self.assertEqual(rec_data["workflow_id"], "product-full")
+        self.assertEqual(rec_data["to_stage"], "requirements")
+
+        show_f01 = json.loads(self._cli(repo, "item", "show", "F01", "--json").stdout)
+        self.assertIn("triage", show_f01["completed_stages"])
+        self.assertEqual(show_f01["current_stage"], "requirements")
+
+        # Progress F01 through requirements -> architecture -> skip prototype -> human_approval
+        req_file = repo / "docs" / "requirements" / "F01.md"
+        req_file.parent.mkdir(parents=True, exist_ok=True)
+        req_file.write_text("# Requirements F01\n", encoding="utf-8")
+        self.assertEqual(self._cli(repo, "item", "advance", "F01").returncode, 0)
+
+        arch_file = repo / "docs" / "architecture" / "F01.md"
+        arch_file.parent.mkdir(parents=True, exist_ok=True)
+        arch_file.write_text("# Architecture F01\n", encoding="utf-8")
+        self.assertEqual(self._cli(repo, "item", "advance", "F01").returncode, 0)
+
+        # Skip optional prototype stage
+        self.assertEqual(
+            self._cli(repo, "item", "advance", "F01", "--skip", "--skip-reason", "API-only change").returncode,
+            0,
+        )
+        self.assertEqual(json.loads(self._cli(repo, "item", "show", "F01", "--json").stdout)["current_stage"], "human_approval")
+
+        # 3. Approve in chat_or_cli mode allows --via chat
+        appr_chat = self._cli(repo, "item", "approve", "F01", "--via", "chat", "--note", "LGTM in chat", "--json")
+        self.assertEqual(appr_chat.returncode, 0, msg=appr_chat.stderr)
+        self.assertTrue(json.loads(appr_chat.stdout)["approved"])
+
+        # Reject from human_approval rolls back to on_reject target ('requirements')
+        rej = self._cli(repo, "item", "reject", "F01", "--reason", "Need edge cases", "--json")
+        self.assertEqual(rej.returncode, 0, msg=rej.stderr)
+        self.assertEqual(json.loads(rej.stdout)["to_stage"], "requirements")
+
+        # Advance back to human_approval
+        req_file.write_text("# Requirements F01 v2\n", encoding="utf-8")
+        self.assertEqual(self._cli(repo, "item", "advance", "F01").returncode, 0)
+        self.assertEqual(self._cli(repo, "item", "advance", "F01").returncode, 0)
+        self.assertEqual(self._cli(repo, "item", "advance", "F01", "--skip", "--skip-reason", "still API-only").returncode, 0)
+
+        # 4. Switch config.json human_approval.mode to cli_only -> --via chat MUST be rejected (exit 2), --via cli succeeds!
+        reconf = self._cli(
+            repo, "setup",
+            "--profile", "in-repo-tracked",
+            "--preset", "dev-standard",
+            "--approval-mode", "cli_only",
+            "--reconfigure",
+            "--non-interactive",
+            "--json",
+        )
+        self.assertEqual(reconf.returncode, 0, msg=reconf.stderr)
+
+        g_cli_only = json.loads(self._cli(repo, "guide", "F01", "--json").stdout)
+        self.assertEqual(g_cli_only["approval_mode"], "cli_only")
+        self.assertIn("--via cli", g_cli_only["next_command"])
+
+        appr_chat_blocked = self._cli(repo, "item", "approve", "F01", "--via", "chat", "--note", "try chat")
+        self.assertEqual(appr_chat_blocked.returncode, 2)
+        self.assertIn("cli_only", appr_chat_blocked.stderr)
+
+        appr_cli_ok = self._cli(repo, "item", "approve", "F01", "--via", "cli", "--note", "Approved via CLI", "--json")
+        self.assertEqual(appr_cli_ok.returncode, 0, msg=appr_cli_ok.stderr)
+        adv_after_appr = self._cli(repo, "item", "advance", "F01", "--json")
+        self.assertEqual(adv_after_appr.returncode, 0, msg=adv_after_appr.stderr)
+        self.assertEqual(json.loads(adv_after_appr.stdout)["to_stage"], "plan_tasks")
+
+        # 5. Test --attest on hybrid-research MCP artifact gate
+        res_start = self._cli(
+            repo, "item", "start",
+            "--id", "R01",
+            "--title", "Chapter 1 benchmark",
+            "--workflow", "hybrid-research",
+            "--json",
+        )
+        self.assertEqual(res_start.returncode, 0, msg=res_start.stderr)
+        outline = repo / "docs" / "chapters" / "R01-outline.md"
+        outline.parent.mkdir(parents=True, exist_ok=True)
+        outline.write_text("# Outline\n", encoding="utf-8")
+        adv_att = self._cli(
+            repo, "item", "advance", "R01",
+            "--attest", "mcp://overleaf/project/thesis/outline-R01=Synced outline v1",
+            "--json",
+        )
+        self.assertEqual(adv_att.returncode, 0, msg=adv_att.stderr)
+        self.assertEqual(json.loads(adv_att.stdout)["to_stage"], "experiment")
+
+        # item list lists both items
+        it_list = json.loads(self._cli(repo, "item", "list", "--json").stdout)
+        self.assertEqual({it["item_id"] for it in it_list["items"]}, {"F01", "R01"})
+
+        # 6. guide <TASK_ID> works for Level 2 Tasks as well
+        add_t = self._cli(
+            repo, "add-task",
+            "--id", "T01",
+            "--title", "Implement feature module",
+            "--plan-doc", "docs/plans/F01.md",
+            "--owned", "src/app.py",
+            "--verify", "true",
+            "--dod", "Module implemented",
+        )
+        self.assertEqual(add_t.returncode, 0, msg=add_t.stderr)
+
+        g_task_json = self._cli(repo, "guide", "T01", "--json")
+        self.assertEqual(g_task_json.returncode, 0, msg=g_task_json.stderr)
+        g_task = json.loads(g_task_json.stdout)
+        self.assertEqual(g_task["kind"], "task")
+        self.assertEqual(g_task["task_id"], "T01")
+        self.assertEqual(g_task["owned_paths"], ["src/app.py"])
+        self.assertIn("claim T01", g_task["next_command"])
+        self.assertTrue(g_task["scope_guard"]["checklist"])
+
+        g_task_txt = self._cli(repo, "guide", "T01")
+        self.assertEqual(g_task_txt.returncode, 0, msg=g_task_txt.stderr)
+        self.assertIn("Guide — Task T01", g_task_txt.stdout)
+
+    def test_setup_non_interactive_stealth_zero_git_pollution_and_explicit_choices(self) -> None:
+        repo = self._init_repo("setup-stealth-repo", with_ci=True)
+
+        # Stealth setup (in-repo-untracked) without explicit --delivery / --verification
+        res = self._cli(
+            repo, "setup",
+            "--profile", "in-repo-untracked",
+            "--preset", "minimal",
+            "--enforcement", "advisory",
+            "--approval-mode", "cli_only",
+            "--non-interactive",
+            "--json",
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        data = json.loads(res.stdout)
+
+        # Phase 1 inspection ran and detected CI + python stack
+        self.assertIn("python", data["phase1_inspection"]["stacks"]["detected"])
+        self.assertIn("github_actions", data["phase1_inspection"]["ci"]["providers"])
+
+        # Phase 2 surfaced explicit delivery & verification choices + notices (never hidden)
+        self.assertEqual(data["phase2_choices"]["storage_profile"]["value"], "in-repo-untracked")
+        self.assertEqual(data["phase2_choices"]["approval_mode"]["value"], "cli_only")
+        self.assertEqual(data["phase2_choices"]["delivery"]["strategy"], "local-merge")
+        self.assertEqual(data["phase2_choices"]["verification"]["mode"], "local")
+        self.assertTrue(data["explicit_notices"])
+
+        # Mermaid preview generated and WORKFLOW.md written inside .harness/ (stealth-safe)
+        self.assertIn("flowchart TD", data["mermaid_preview"])
+        wf_md = pathlib.Path(data["workflow_md_path"])
+        self.assertTrue(wf_md.is_file())
+        self.assertEqual(wf_md, (repo / ".harness" / "WORKFLOW.md").resolve())
+        self.assertFalse((repo / "docs" / "WORKFLOW.md").exists())
+
+        # ZERO Git pollution in stealth mode!
+        git_st = self._git(repo, "status", "--porcelain")
+        self.assertEqual(git_st.stdout.strip(), "", msg=f"Stealth setup polluted git status:\n{git_st.stdout}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,8 @@ description: >-
 
 Follow `{{CLI_CMD}} protocol` §2 for your `<ID>` and `<AGENT>`. Runtime name: `antigravity`.
 
-1. `{{CLI_CMD}} claim <ID> --agent <AGENT> --runtime antigravity`. Exit `2` means stop and report. Work only inside the returned `lease.worktree_path`.
-2. Edit only `owned_paths`. Commit on `task/<id>` inside the worktree.
+1. Check `{{CLI_CMD}} guide <ID>` for required artifacts, gates, and `scope_guard` boundaries, then run `{{CLI_CMD}} claim <ID> --agent <AGENT> --runtime antigravity`. Exit `2` means stop and report. Work only inside the returned `lease.worktree_path`.
+2. Edit only `owned_paths`. If the fix requires out-of-scope changes (e.g. violating a workflow `scope_guard`), stop and report so the orchestrator can run `item reclassify`. Commit on `task/<id>` inside the worktree.
 3. Heartbeat each cycle with `{{CLI_CMD}} heartbeat <ID> --agent <AGENT> --iteration --note "<progress>"`. Exit `4` means stop and `fail`.
 4. `{{CLI_CMD}} verify <ID> --agent <AGENT>`, then `complete` only if verify exited `0`.
 5. On a blocker, `{{CLI_CMD}} fail <ID> --agent <AGENT> --reason "<root cause>" --error-sig <code>`.
