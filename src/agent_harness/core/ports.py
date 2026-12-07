@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 
 # ---------------------------------------------------------------------------
@@ -47,18 +47,21 @@ class TaskStatus(str, Enum):
     RESERVED = "reserved"
     IN_PROGRESS = "in_progress"
     VERIFIED = "verified"
+    AWAITING_REVIEW = "awaiting_review"
+    PR_OPEN = "pr_open"
     MERGED = "merged"
+    DELIVERED = "delivered"
     DONE = "done"
     FAILED = "failed"
     BLOCKED = "blocked"
 
     @property
     def is_terminal(self) -> bool:
-        return self in (TaskStatus.MERGED, TaskStatus.DONE)
+        return self in (TaskStatus.MERGED, TaskStatus.DONE, TaskStatus.DELIVERED)
 
     @property
     def unlocks_dependents(self) -> bool:
-        return self in (TaskStatus.MERGED, TaskStatus.DONE)
+        return self in (TaskStatus.MERGED, TaskStatus.DONE, TaskStatus.DELIVERED)
 
     @classmethod
     def coerce(cls, value: TaskStatus | str) -> TaskStatus:
@@ -87,7 +90,17 @@ def _to_int_tuple(values: Any) -> tuple[int, ...]:
 def _freeze_mapping(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
     if not raw:
         return MappingProxyType({})
+    if isinstance(raw, MappingProxyType):
+        return raw
     return MappingProxyType(dict(raw))
+
+
+def _unfreeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _unfreeze_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_value(v) for v in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,12 @@ class TaskSpec:
     timeout_sec: int = 900
     heartbeat_ttl_sec: int = 240
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    repo: str = ""
+    cross_repo_refs: tuple[str, ...] = ()
+    workflow_id: str = ""
+    pr_url: str = ""
+    pr_number: int | None = None
+    delivery_status: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "depends_on", _to_str_tuple(self.depends_on))
@@ -124,6 +143,9 @@ class TaskSpec:
         object.__setattr__(self, "dod", _to_str_tuple(self.dod))
         object.__setattr__(self, "status", TaskStatus.coerce(self.status))
         object.__setattr__(self, "metadata", _freeze_mapping(self.metadata))
+        object.__setattr__(self, "cross_repo_refs", _to_str_tuple(self.cross_repo_refs))
+        if self.pr_number is not None:
+            object.__setattr__(self, "pr_number", int(self.pr_number))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,11 +168,18 @@ class TaskSpec:
             "max_iterations": self.max_iterations,
             "timeout_sec": self.timeout_sec,
             "heartbeat_ttl_sec": self.heartbeat_ttl_sec,
-            "metadata": dict(self.metadata),
+            "metadata": _unfreeze_value(self.metadata),
+            "repo": self.repo,
+            "cross_repo_refs": list(self.cross_repo_refs),
+            "workflow_id": self.workflow_id,
+            "pr_url": self.pr_url,
+            "pr_number": self.pr_number,
+            "delivery_status": self.delivery_status,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TaskSpec:
+        raw_pr_num = data.get("pr_number")
         return cls(
             id=str(data["id"]),
             title=str(data["title"]),
@@ -172,6 +201,12 @@ class TaskSpec:
             timeout_sec=int(data.get("timeout_sec", 900)),
             heartbeat_ttl_sec=int(data.get("heartbeat_ttl_sec", 240)),
             metadata=data.get("metadata") or {},
+            repo=str(data.get("repo", "")),
+            cross_repo_refs=_to_str_tuple(data.get("cross_repo_refs")),
+            workflow_id=str(data.get("workflow_id", "")),
+            pr_url=str(data.get("pr_url", "")),
+            pr_number=int(raw_pr_num) if raw_pr_num is not None else None,
+            delivery_status=str(data.get("delivery_status", "")),
         )
 
 
@@ -314,13 +349,15 @@ class VerificationReceipt:
     worktree_path: str = ""
     hmac_sha256: str = ""
     summary: str = ""
+    ci_evidence: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "commands", _to_str_tuple(self.commands))
         object.__setattr__(self, "exit_codes", _to_int_tuple(self.exit_codes))
+        object.__setattr__(self, "ci_evidence", _freeze_mapping(self.ci_evidence))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "task_id": self.task_id,
             "agent_id": self.agent_id,
             "attempt": self.attempt,
@@ -334,6 +371,9 @@ class VerificationReceipt:
             "hmac_sha256": self.hmac_sha256,
             "summary": self.summary,
         }
+        if self.ci_evidence:
+            payload["ci_evidence"] = _unfreeze_value(self.ci_evidence)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> VerificationReceipt:
@@ -350,6 +390,7 @@ class VerificationReceipt:
             worktree_path=str(data.get("worktree_path", "")),
             hmac_sha256=str(data.get("hmac_sha256", "")),
             summary=str(data.get("summary", "")),
+            ci_evidence=data.get("ci_evidence") or {},
         )
 
 
@@ -386,6 +427,246 @@ class AuditFinding:
             commit_sha=data.get("commit_sha"),
             task_id=data.get("task_id"),
             paths=_to_str_tuple(data.get("paths")),
+        )
+
+
+@dataclass(frozen=True)
+class ArtifactRef:
+    """Location-agnostic artifact URI reference (`file://`, `mcp://`, `url://`)."""
+
+    uri: str
+    scheme: str
+    path_or_target: str
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "uri": self.uri,
+            "scheme": self.scheme,
+            "path_or_target": self.path_or_target,
+        }
+        if self.description:
+            payload["description"] = self.description
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ArtifactRef:
+        return cls(
+            uri=str(data["uri"]),
+            scheme=str(data["scheme"]),
+            path_or_target=str(data["path_or_target"]),
+            description=str(data.get("description", "")),
+        )
+
+
+@dataclass(frozen=True)
+class ArtifactAttestation:
+    """Structured attestation proving an external/MCP or URL artifact was read or updated."""
+
+    uri: str
+    attested_at: str
+    actor: str
+    summary: str = ""
+    version: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", _freeze_mapping(self.metadata))
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "uri": self.uri,
+            "attested_at": self.attested_at,
+            "actor": self.actor,
+            "summary": self.summary,
+            "version": self.version,
+        }
+        if self.metadata:
+            payload["metadata"] = _unfreeze_value(self.metadata)
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ArtifactAttestation:
+        return cls(
+            uri=str(data["uri"]),
+            attested_at=str(data["attested_at"]),
+            actor=str(data["actor"]),
+            summary=str(data.get("summary", "")),
+            version=str(data.get("version", "")),
+            metadata=data.get("metadata") or {},
+        )
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """Result of delivering a verified task branch (local-merge, PR, or branch-only)."""
+
+    strategy: str
+    task_id: str
+    branch: str
+    merged: bool
+    merge_commit: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    status: str = ""
+    details: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        if self.pr_number is not None:
+            object.__setattr__(self, "pr_number", int(self.pr_number))
+        object.__setattr__(self, "details", _freeze_mapping(self.details))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "task_id": self.task_id,
+            "branch": self.branch,
+            "merged": self.merged,
+            "merge_commit": self.merge_commit,
+            "pr_number": self.pr_number,
+            "pr_url": self.pr_url,
+            "status": self.status,
+            "details": _unfreeze_value(self.details),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DeliveryResult:
+        raw_pr_num = data.get("pr_number")
+        return cls(
+            strategy=str(data["strategy"]),
+            task_id=str(data["task_id"]),
+            branch=str(data["branch"]),
+            merged=bool(data.get("merged", False)),
+            merge_commit=str(data.get("merge_commit", "")),
+            pr_number=int(raw_pr_num) if raw_pr_num is not None else None,
+            pr_url=str(data.get("pr_url", "")),
+            status=str(data.get("status", "")),
+            details=data.get("details") or {},
+        )
+
+
+@dataclass(frozen=True)
+class CiCheckResult:
+    """Result of an external CI workflow run or pull-request check bound to a head SHA."""
+
+    provider: str
+    run_id: str
+    workflow_name: str
+    conclusion: str
+    head_sha: str
+    run_url: str = ""
+    passed: bool = False
+    details: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "details", _freeze_mapping(self.details))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "run_id": self.run_id,
+            "workflow_name": self.workflow_name,
+            "conclusion": self.conclusion,
+            "head_sha": self.head_sha,
+            "run_url": self.run_url,
+            "passed": self.passed,
+            "details": _unfreeze_value(self.details),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CiCheckResult:
+        return cls(
+            provider=str(data["provider"]),
+            run_id=str(data["run_id"]),
+            workflow_name=str(data["workflow_name"]),
+            conclusion=str(data["conclusion"]),
+            head_sha=str(data["head_sha"]),
+            run_url=str(data.get("run_url", "")),
+            passed=bool(data.get("passed", False)),
+            details=data.get("details") or {},
+        )
+
+
+@dataclass(frozen=True)
+class RuntimeMenuSelector:
+    """Single model/effort selector advertised during a Runtime Capability Handshake."""
+
+    name: str
+    model_class: str = ""
+    fixed_effort: str = ""
+    can_override_effort: bool = False
+    is_inherit: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"name": self.name}
+        if self.model_class:
+            payload["model_class"] = self.model_class
+        if self.fixed_effort:
+            payload["fixed_effort"] = self.fixed_effort
+        if self.can_override_effort:
+            payload["can_override_effort"] = True
+        if self.is_inherit:
+            payload["is_inherit"] = True
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RuntimeMenuSelector:
+        return cls(
+            name=str(data["name"]),
+            model_class=str(data.get("model_class", "")),
+            fixed_effort=str(data.get("fixed_effort", "")),
+            can_override_effort=bool(data.get("can_override_effort", False)),
+            is_inherit=bool(data.get("is_inherit", False)),
+        )
+
+
+@dataclass(frozen=True)
+class RuntimeMenu:
+    """Ephemeral session capability menu registered by an agent runtime."""
+
+    runtime: str
+    registered_at: str = ""
+    session_model: str = ""
+    session_class: str = ""
+    session_effort: str = ""
+    can_override_effort: bool = False
+    selectors: tuple[RuntimeMenuSelector, ...] = ()
+    schema_version: int = 1
+
+    def __post_init__(self) -> None:
+        coerced = tuple(
+            s if isinstance(s, RuntimeMenuSelector) else RuntimeMenuSelector.from_dict(s)
+            for s in (self.selectors or ())
+        )
+        object.__setattr__(self, "selectors", coerced)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "runtime": self.runtime,
+            "registered_at": self.registered_at,
+            "session_model": self.session_model,
+            "session_class": self.session_class,
+            "session_effort": self.session_effort,
+            "can_override_effort": self.can_override_effort,
+            "selectors": [s.to_dict() for s in self.selectors],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RuntimeMenu:
+        raw_selectors = data.get("selectors") or ()
+        return cls(
+            runtime=str(data["runtime"]),
+            registered_at=str(data.get("registered_at", "")),
+            session_model=str(data.get("session_model", "")),
+            session_class=str(data.get("session_class", "")),
+            session_effort=str(data.get("session_effort", "")),
+            can_override_effort=bool(data.get("can_override_effort", False)),
+            selectors=tuple(
+                s if isinstance(s, RuntimeMenuSelector) else RuntimeMenuSelector.from_dict(s)
+                for s in raw_selectors
+            ),
+            schema_version=int(data.get("schema_version", 1)),
         )
 
 
@@ -515,4 +796,64 @@ class LeaseCoordinator(Protocol):
 
     def is_merged(self, task_id: str) -> bool:
         """Return True iff the task has landed as merged on the authoritative branch."""
+        ...
+
+
+@runtime_checkable
+class DeliveryProvider(Protocol):
+    """Port for delivering verified task branches (PR creation, review sync, merge status)."""
+
+    def deliver(
+        self,
+        task: TaskSpec,
+        *,
+        branch: str,
+        base_branch: str = "main",
+        title: str = "",
+        body: str = "",
+        strategy: str = "pull-request",
+        merge_owner: str = "human",
+        stealth: bool = False,
+        dry_run: bool = False,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> DeliveryResult:
+        """Deliver a verified task branch according to the configured delivery strategy."""
+        ...
+
+    def sync_status(
+        self,
+        task: TaskSpec,
+        *,
+        branch: str = "",
+        pr_number: int | None = None,
+        pr_url: str = "",
+    ) -> DeliveryResult:
+        """Query the latest remote review/merge status for an already-delivered task."""
+        ...
+
+
+@runtime_checkable
+class CiProvider(Protocol):
+    """Port for watching and querying external CI workflow checks bound to a commit SHA."""
+
+    def trigger_or_watch(
+        self,
+        *,
+        branch: str,
+        head_sha: str,
+        workflows: Sequence[str] = (),
+        timeout_sec: int = 600,
+        poll_interval_sec: int = 10,
+    ) -> list[CiCheckResult]:
+        """Trigger or watch CI runs for `head_sha` and return structured check results."""
+        ...
+
+    def get_status(
+        self,
+        *,
+        branch: str,
+        head_sha: str,
+        workflows: Sequence[str] = (),
+    ) -> list[CiCheckResult]:
+        """Return current CI check statuses for `branch` / `head_sha` without blocking."""
         ...
