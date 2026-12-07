@@ -453,5 +453,323 @@ class WorktreeAndWaveTests(unittest.TestCase):
         self.assertEqual(files, ["src/T51.out"])
 
 
+@unittest.skipUnless(HAS_GIT, "git is required")
+class AdaptiveIsolationAndDepSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self._tmp.name).resolve()
+        self.root = base / "repo"
+        self.state_dir = base / "state"
+        self.root.mkdir()
+        self.state_dir.mkdir()
+        _init_repo(self.root)
+        # Add multiple directories to exercise sparse checkout and read-only expansion.
+        for rel, content in (
+            ("packages/auth/login.ts", "export const login = () => true;\n"),
+            ("packages/ui/button.tsx", "export const Button = () => null;\n"),
+            ("packages/shared/types.ts", "export type UserId = string;\n"),
+            ("packages/heavy/assets/model.dat", "heavy-binary-data\n" * 64),
+            ("docs/spec.md", "# Spec\n"),
+        ):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-q", "-m", "add monorepo layout")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_measure_repo_metrics_caches_by_head_sha_and_refreshes_on_new_commit(self):
+        first = runner.measure_repo_metrics(self.root, state_dir=self.state_dir, file_threshold=20)
+        self.assertFalse(first.from_cache)
+        self.assertEqual(first.recommended_mode, "full")
+        self.assertFalse(first.has_git_lfs)
+        self.assertGreaterEqual(first.tracked_files, 9)
+        self.assertGreater(first.estimated_size_bytes, 0)
+
+        cache_file = self.state_dir / "repo-metrics.json"
+        self.assertTrue(cache_file.is_file())
+        cached_payload = __import__("json").loads(cache_file.read_text(encoding="utf-8"))
+        self.assertEqual(cached_payload["head_sha"], first.head_sha)
+        self.assertEqual(cached_payload["tracked_files"], first.tracked_files)
+
+        # Same HEAD uses cache without rescanning, yet dynamically re-evaluates thresholds.
+        second = runner.measure_repo_metrics(self.root, state_dir=self.state_dir, file_threshold=20)
+        self.assertTrue(second.from_cache)
+        self.assertEqual(second.head_sha, first.head_sha)
+        self.assertEqual(second.recommended_mode, "full")
+
+        # Lower threshold on same cached HEAD flips recommended_mode to sparse dynamically.
+        low_thr = runner.measure_repo_metrics(self.root, state_dir=self.state_dir, file_threshold=5)
+        self.assertTrue(low_thr.from_cache)
+        self.assertEqual(low_thr.recommended_mode, "sparse")
+        self.assertTrue(any("tracked_files" in r for r in low_thr.reasons))
+
+        # Manual override in .harness/local.json takes precedence over auto thresholds.
+        (self.root / ".harness").mkdir(exist_ok=True)
+        (self.root / ".harness" / "local.json").write_text('{"worktree_mode": "full"}\n', encoding="utf-8")
+        forced_full = runner.measure_repo_metrics(self.root, state_dir=self.state_dir, file_threshold=1)
+        self.assertTrue(forced_full.from_cache)
+        self.assertEqual(forced_full.worktree_mode_override, "full")
+        self.assertEqual(forced_full.recommended_mode, "full")
+
+        (self.root / ".harness" / "local.json").write_text('{"worktree_mode": "sparse"}\n', encoding="utf-8")
+        forced_sparse = runner.measure_repo_metrics(self.root, state_dir=self.state_dir, file_threshold=99999)
+        self.assertEqual(forced_sparse.worktree_mode_override, "sparse")
+        self.assertEqual(forced_sparse.recommended_mode, "sparse")
+
+        # Reset to auto and commit new files -> HEAD changes -> cache refreshes automatically.
+        (self.root / ".harness" / "local.json").write_text('{"worktree_mode": "auto"}\n', encoding="utf-8")
+        for idx in range(15):
+            extra = self.root / "packages" / "heavy" / f"extra_{idx}.txt"
+            extra.write_text(f"extra {idx}\n", encoding="utf-8")
+        _git(self.root, "add", "packages/heavy")
+        _git(self.root, "commit", "-q", "-m", "grow repo beyond threshold")
+
+        grown = runner.measure_repo_metrics(self.root, state_dir=self.state_dir, file_threshold=20)
+        self.assertFalse(grown.from_cache)
+        self.assertNotEqual(grown.head_sha, first.head_sha)
+        self.assertGreaterEqual(grown.tracked_files, first.tracked_files + 15)
+        self.assertEqual(grown.recommended_mode, "sparse")
+
+        with self.assertRaises(ValueError):
+            runner.measure_repo_metrics(self.root, state_dir=self.state_dir, worktree_mode="invalid")
+
+    def test_automatic_sparse_worktree_via_low_threshold_and_readonly_expansion(self):
+        task = TaskSpec(
+            id="S01",
+            title="auth work",
+            owned_paths=("packages/auth/**",),
+            readonly_paths=("docs/spec.md",),
+            verify_commands=("test -f packages/auth/login.ts",),
+        )
+        info = runner.provision_worktree(
+            self.root,
+            task,
+            state_dir=self.state_dir,
+            file_threshold=5,
+        )
+        self.assertEqual(info.worktree_mode, "sparse")
+        self.assertIn("packages/auth", info.sparse_paths)
+        self.assertIn("docs", info.sparse_paths)
+
+        wt = info.worktree_path
+        # Owned paths, readonly paths, and root manifests are materialized.
+        self.assertTrue((wt / "package.json").is_file())
+        self.assertTrue((wt / "packages" / "auth" / "login.ts").is_file())
+        self.assertTrue((wt / "docs" / "spec.md").is_file())
+        # Unowned heavy / sibling directories are NOT materialized in the sparse worktree.
+        self.assertFalse((wt / "packages" / "heavy" / "assets" / "model.dat").exists())
+        self.assertFalse((wt / "packages" / "shared" / "types.ts").exists())
+        self.assertFalse((wt / "packages" / "ui" / "button.tsx").exists())
+        # Main checkout remains completely full and clean.
+        self.assertTrue((self.root / "packages" / "heavy" / "assets" / "model.dat").is_file())
+        self.assertEqual(_git(wt, "status", "--porcelain").stdout.strip(), "")
+
+        # Re-provisioning reuses sparse worktree non-destructively.
+        reused = runner.provision_worktree(self.root, task, state_dir=self.state_dir, file_threshold=5)
+        self.assertTrue(reused.reused_branch)
+        self.assertEqual(reused.worktree_mode, "sparse")
+
+        # On-demand read-only expansion materializes packages/shared without loosening owned_paths.
+        expanded = runner.expand_worktree_readonly(wt, "packages/shared/types.ts")
+        self.assertTrue(expanded["sparse_enabled"])
+        self.assertEqual(expanded["added_path"], "packages/shared")
+        self.assertIn("packages/shared", expanded["sparse_paths"])
+        self.assertTrue((wt / "packages" / "shared" / "types.ts").is_file())
+        # Still excludes unrelated heavy directory.
+        self.assertFalse((wt / "packages" / "heavy" / "assets" / "model.dat").exists())
+
+        # Committing an edit to the expanded read-only dir MUST still fail owned_paths boundary verification!
+        (wt / "packages" / "shared" / "types.ts").write_text("export type UserId = number;\n", encoding="utf-8")
+        _git(wt, "add", "packages/shared/types.ts")
+        _git(wt, "commit", "-q", "-m", "illegal edit in expanded readonly dir")
+        violations = runner.committed_boundary_violations(wt, task.owned_paths, base_branch="main")
+        self.assertEqual(violations, ["packages/shared/types.ts"])
+
+        # Reject invalid expansion paths.
+        with self.assertRaises(runner.WorktreeError):
+            runner.expand_worktree_readonly(wt, "../outside")
+        with self.assertRaises(runner.WorktreeError):
+            runner.expand_worktree_readonly(wt, "/etc/passwd")
+
+    def test_automatic_sparse_worktree_triggered_by_git_lfs_attributes(self):
+        (self.root / ".gitattributes").write_text(
+            "# LFS tracking\n*.dat filter=lfs diff=lfs merge=lfs -text\n",
+            encoding="utf-8",
+        )
+        _git(self.root, "add", ".gitattributes")
+        _git(self.root, "commit", "-q", "-m", "enable git lfs attribute")
+
+        metrics = runner.measure_repo_metrics(self.root, state_dir=self.state_dir)
+        self.assertTrue(metrics.has_git_lfs)
+        self.assertEqual(metrics.lfs_patterns, ("*.dat",))
+        self.assertEqual(metrics.recommended_mode, "sparse")
+        self.assertIn("git_lfs_detected", metrics.reasons)
+
+        task = TaskSpec(id="LFS1", title="ui", owned_paths=("packages/ui/**",))
+        info = runner.provision_worktree(self.root, task, state_dir=self.state_dir)
+        self.assertEqual(info.worktree_mode, "sparse")
+        self.assertTrue((info.worktree_path / "packages" / "ui" / "button.tsx").is_file())
+        self.assertFalse((info.worktree_path / "packages" / "heavy" / "assets" / "model.dat").exists())
+
+        # Explicit full override forces full checkout even with LFS present.
+        task_full = TaskSpec(id="LFS2", title="full", owned_paths=("packages/ui/**",))
+        info_full = runner.provision_worktree(
+            self.root,
+            task_full,
+            state_dir=self.state_dir,
+            worktree_mode="full",
+        )
+        self.assertEqual(info_full.worktree_mode, "full")
+        self.assertTrue((info_full.worktree_path / "packages" / "heavy" / "assets" / "model.dat").is_file())
+        noop_expand = runner.expand_worktree_readonly(info_full.worktree_path, "packages/shared")
+        self.assertFalse(noop_expand["sparse_enabled"])
+        self.assertTrue(noop_expand["already_full"])
+
+    def test_lockfile_hash_snapshots_isolate_parallel_workers_and_gc_dep_snapshots(self):
+        # Create immutable snapshot AAA for initial lockfile.
+        snap_aaa = runner.create_dep_snapshot(self.root, "node_modules", state_dir=self.state_dir)
+        self.assertIsNotNone(snap_aaa)
+        assert snap_aaa is not None
+        self.assertFalse(snap_aaa.reused)
+        self.assertTrue(snap_aaa.meta_path.is_file())
+        meta = __import__("json").loads(snap_aaa.meta_path.read_text(encoding="utf-8"))
+        self.assertTrue(meta["immutable"])
+        self.assertEqual(meta["kind"], "node_modules")
+        self.assertEqual(meta["lock_hash"], snap_aaa.lock_hash)
+
+        # Second creation on identical lockfile reuses existing snapshot.
+        snap_aaa_reused = runner.create_dep_snapshot(self.root, "node_modules", state_dir=self.state_dir)
+        self.assertIsNotNone(snap_aaa_reused)
+        self.assertTrue(snap_aaa_reused.reused)
+        self.assertEqual(snap_aaa_reused.snapshot_dir, snap_aaa.snapshot_dir)
+
+        # Workers B & C do NOT own package.json -> symlink to immutable snapshot AAA.
+        task_b = TaskSpec(id="WB", title="auth", owned_paths=("packages/auth/**",))
+        task_c = TaskSpec(id="WC", title="ui", owned_paths=("packages/ui/**",))
+        info_b = runner.provision_worktree(self.root, task_b, state_dir=self.state_dir)
+        info_c = runner.provision_worktree(self.root, task_c, state_dir=self.state_dir)
+
+        self.assertTrue(info_b.node_modules_symlinked)
+        self.assertTrue(info_c.node_modules_symlinked)
+        self.assertEqual(info_b.dep_isolation["node_modules"], "snapshot_symlink")
+        self.assertEqual((info_b.worktree_path / "node_modules").resolve(), snap_aaa.content_dir.resolve())
+        self.assertEqual((info_c.worktree_path / "node_modules").resolve(), snap_aaa.content_dir.resolve())
+
+        # Shared cache env vars are populated on WorktreeInfo and respect user overrides.
+        for key in runner.SHARED_CACHE_ENV_VARS:
+            self.assertIn(key, info_b.cache_env)
+            self.assertTrue(info_b.cache_env[key].startswith(str(self.state_dir / "caches")))
+        custom_caches = runner.shared_cache_env(
+            self.root,
+            state_dir=self.state_dir,
+            env={"NPM_CONFIG_CACHE": "/custom/npm-cache"},
+        )
+        self.assertEqual(custom_caches["NPM_CONFIG_CACHE"], "/custom/npm-cache")
+
+        # Worker A DOES own package.json & package-lock.json -> isolated CoW/copy, NOT symlink!
+        task_a = TaskSpec(id="WA", title="upgrade deps", owned_paths=("package.json", "package-lock.json"))
+        info_a = runner.provision_worktree(self.root, task_a, state_dir=self.state_dir)
+        nm_a = info_a.worktree_path / "node_modules"
+        self.assertFalse(info_a.node_modules_symlinked)
+        self.assertFalse(nm_a.is_symlink())
+        self.assertTrue(nm_a.is_dir())
+        self.assertIn(info_a.dep_isolation["node_modules"], ("cow_reflink", "isolated_copy"))
+
+        # Worker A mutates package.json, package-lock.json, and its own node_modules.
+        (info_a.worktree_path / "package.json").write_text('{"name": "fixture", "version": "2.0.0"}\n', encoding="utf-8")
+        (info_a.worktree_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+        (nm_a / "dep" / "index.js").write_text("module.exports = 2;\n", encoding="utf-8")
+        (nm_a / "added_pkg").mkdir()
+        (nm_a / "added_pkg" / "index.js").write_text("module.exports = 'new';\n", encoding="utf-8")
+
+        # Parallel workers B & C, snapshot AAA, and root node_modules remain 100% untouched!
+        self.assertEqual((info_b.worktree_path / "node_modules" / "dep" / "index.js").read_text(), "module.exports = 1;\n")
+        self.assertEqual((info_c.worktree_path / "node_modules" / "dep" / "index.js").read_text(), "module.exports = 1;\n")
+        self.assertFalse((info_b.worktree_path / "node_modules" / "added_pkg").exists())
+        self.assertEqual((snap_aaa.content_dir / "dep" / "index.js").read_text(), "module.exports = 1;\n")
+        self.assertEqual((self.root / "node_modules" / "dep" / "index.js").read_text(), "module.exports = 1;\n")
+
+        # Worker A commits and merges into main -> HEAD moves to lockfile BBB and new snapshot BBB is built.
+        _git(info_a.worktree_path, "add", "package.json", "package-lock.json")
+        _git(info_a.worktree_path, "commit", "-q", "-m", "upgrade deps to v2")
+        _git(self.root, "merge", "--no-ff", "-q", "-m", "merge WA", info_a.branch)
+        (self.root / "node_modules" / "dep" / "index.js").write_text("module.exports = 2;\n", encoding="utf-8")
+        snap_bbb = runner.create_dep_snapshot(self.root, "node_modules", state_dir=self.state_dir)
+        self.assertIsNotNone(snap_bbb)
+        assert snap_bbb is not None
+        self.assertNotEqual(snap_bbb.lock_hash, snap_aaa.lock_hash)
+
+        # Even AFTER main merged BBB, active workers B & C STILL read immutable AAA (v1)!
+        self.assertEqual((info_b.worktree_path / "node_modules" / "dep" / "index.js").read_text(), "module.exports = 1;\n")
+        self.assertEqual((info_c.worktree_path / "node_modules" / "dep" / "index.js").read_text(), "module.exports = 1;\n")
+
+        # New worker D provisioned after merge gets snapshot BBB (v2).
+        task_d = TaskSpec(id="WD", title="new task", owned_paths=("docs/**",))
+        info_d = runner.provision_worktree(self.root, task_d, state_dir=self.state_dir)
+        self.assertEqual((info_d.worktree_path / "node_modules").resolve(), snap_bbb.content_dir.resolve())
+        self.assertEqual((info_d.worktree_path / "node_modules" / "dep" / "index.js").read_text(), "module.exports = 2;\n")
+
+        # GC while B & C are still active MUST retain BOTH AAA (active_worktree) and BBB (current_head + active_worktree).
+        gc_active = runner.gc_dep_snapshots(self.root, state_dir=self.state_dir)
+        self.assertEqual(gc_active["removed_count"], 0)
+        self.assertEqual(gc_active["kept_count"], 2)
+        kept_by_name = {k["name"]: k for k in gc_active["kept"]}
+        self.assertIn("active_worktree", kept_by_name[snap_aaa.snapshot_dir.name]["reasons"])
+        self.assertIn("current_head", kept_by_name[snap_bbb.snapshot_dir.name]["reasons"])
+
+        # Clean up B, C, and A; dry-run GC reports AAA without deleting it.
+        runner.cleanup_worktree(self.root, info_a.worktree_path)
+        runner.cleanup_worktree(self.root, info_b.worktree_path)
+        runner.cleanup_worktree(self.root, info_c.worktree_path)
+
+        gc_dry = runner.gc_dep_snapshots(self.root, state_dir=self.state_dir, dry_run=True)
+        self.assertEqual(gc_dry["removed_count"], 1)
+        self.assertEqual(gc_dry["removed"][0]["name"], snap_aaa.snapshot_dir.name)
+        self.assertGreater(gc_dry["freed_bytes"], 0)
+        self.assertTrue(snap_aaa.snapshot_dir.is_dir())
+
+        # Real GC deletes unused AAA while retaining current HEAD snapshot BBB.
+        gc_real = runner.gc_dep_snapshots(self.root, state_dir=self.state_dir, dry_run=False)
+        self.assertEqual(gc_real["removed_count"], 1)
+        self.assertEqual(gc_real["removed"][0]["name"], snap_aaa.snapshot_dir.name)
+        self.assertFalse(snap_aaa.snapshot_dir.exists())
+        self.assertTrue(snap_bbb.snapshot_dir.is_dir())
+
+        # Clean up D as well; BBB is STILL kept because it matches current HEAD lockfile.
+        runner.cleanup_worktree(self.root, info_d.worktree_path)
+        gc_head_only = runner.gc_dep_snapshots(self.root, state_dir=self.state_dir)
+        self.assertEqual(gc_head_only["removed_count"], 0)
+        self.assertTrue(snap_bbb.snapshot_dir.is_dir())
+
+    def test_python_venv_lockfile_snapshot_and_cow_isolation(self):
+        (self.root / "pyproject.toml").write_text('[project]\nname = "pyfix"\n', encoding="utf-8")
+        (self.root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("node_modules\n.venv\n.worktrees/\n", encoding="utf-8")
+        _git(self.root, "add", "pyproject.toml", "uv.lock", ".gitignore")
+        _git(self.root, "commit", "-q", "-m", "add python lockfile")
+
+        (self.root / ".venv" / "bin").mkdir(parents=True)
+        (self.root / ".venv" / "bin" / "marker").write_text("venv-v1\n", encoding="utf-8")
+
+        task_ro = TaskSpec(id="PY1", title="app", owned_paths=("packages/auth/**",))
+        info_ro = runner.provision_worktree(self.root, task_ro, state_dir=self.state_dir, snapshot_deps=True)
+        self.assertTrue(info_ro.venv_symlinked)
+        self.assertEqual(info_ro.dep_isolation[".venv"], "snapshot_symlink")
+        self.assertTrue((info_ro.worktree_path / ".venv").is_symlink())
+        self.assertEqual((info_ro.worktree_path / ".venv" / "bin" / "marker").read_text(), "venv-v1\n")
+
+        task_rw = TaskSpec(id="PY2", title="bump py deps", owned_paths=("pyproject.toml", "uv.lock"))
+        info_rw = runner.provision_worktree(self.root, task_rw, state_dir=self.state_dir, snapshot_deps=True)
+        self.assertFalse(info_rw.venv_symlinked)
+        self.assertFalse((info_rw.worktree_path / ".venv").is_symlink())
+        self.assertIn(info_rw.dep_isolation[".venv"], ("cow_reflink", "isolated_copy"))
+        (info_rw.worktree_path / ".venv" / "bin" / "marker").write_text("venv-v2\n", encoding="utf-8")
+        # Parallel worker PY1 remains untouched.
+        self.assertEqual((info_ro.worktree_path / ".venv" / "bin" / "marker").read_text(), "venv-v1\n")
+
+
 if __name__ == "__main__":
     unittest.main()

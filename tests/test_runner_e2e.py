@@ -334,6 +334,77 @@ class RunnerE2ETests(unittest.TestCase):
         self.assertEqual(out["status"], "failed")
         self.assertEqual(self.leases()["E3"]["status"], "failed")
 
+    def test_run_task_sparse_worktree_via_local_config_and_shared_cache_env(self) -> None:
+        # Add an unowned heavy directory, a feature directory, and a new task E4.
+        (self.repo / "heavy" / "assets").mkdir(parents=True)
+        (self.repo / "heavy" / "assets" / "blob.bin").write_text("heavy-payload\n", encoding="utf-8")
+        (self.repo / "packages" / "feature").mkdir(parents=True)
+        (self.repo / "packages" / "feature" / "e4.txt").write_text("seed\n", encoding="utf-8")
+        (self.repo / "docs" / "tasks" / "E4.md").write_text(
+            task_md("E4", "packages/feature/e4.txt"),
+            encoding="utf-8",
+        )
+        gi = self.repo / ".gitignore"
+        gi.write_text(gi.read_text(encoding="utf-8") + ".harness/local.json\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "add sparse fixture task E4")
+        git(self.repo, "push", "-q", "origin", "main")
+
+        # Enable sparse mode via local.json without modifying tracked files.
+        (self.repo / ".harness" / "local.json").write_text(
+            json.dumps({"worktree_mode": "sparse"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Wrap runner script to capture shared cache env vars and verify sparse checkout inside the worker.
+        probe_out = self.repo.parent / "e4-probe.json"
+        sparse_runner = self.repo.parent / "sparse_runner.py"
+        sparse_runner.write_text(
+            textwrap.dedent(
+                f"""\
+                import json, os, pathlib, subprocess
+                wt = pathlib.Path(os.environ["HARNESS_WORKTREE"])
+                probe = {{
+                    "heavy_exists": (wt / "heavy" / "assets" / "blob.bin").exists(),
+                    "owned_exists": (wt / "packages" / "feature" / "e4.txt").is_file(),
+                    "caches": {{
+                        k: os.environ.get(k, "")
+                        for k in ("NPM_CONFIG_CACHE", "UV_CACHE_DIR", "CARGO_TARGET_DIR", "GOMODCACHE")
+                    }},
+                }}
+                pathlib.Path({str(probe_out)!r}).write_text(json.dumps(probe), encoding="utf-8")
+                (wt / "packages" / "feature" / "e4.txt").write_text("done-sparse\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "packages/feature/e4.txt"], cwd=wt, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "feat: E4 sparse"], cwd=wt, check=True)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        res = self.cli("run-task", "E4", HARNESS_RUNNER_CMD=f"{sys.executable} {sparse_runner}")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        out = self._result(res)
+        self.assertEqual(out["status"], "verified")
+        self._assert_signed_passing(out["receipt"], "E4")
+        self._verify_signature(out["receipt"])
+
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        self.assertFalse(probe["heavy_exists"])
+        self.assertTrue(probe["owned_exists"])
+        for key, val in probe["caches"].items():
+            self.assertTrue(val, f"missing shared cache env var {key}")
+        # HEAD-SHA metrics cache was written under state_dir.
+        metrics_file = self.state_dir() / "repo-metrics.json"
+        self.assertTrue(metrics_file.is_file())
+        metrics_data = json.loads(metrics_file.read_text(encoding="utf-8"))
+        self.assertEqual(metrics_data["head_sha"], git(self.repo, "rev-parse", "HEAD"))
+
+        # Main repo checkout remains full and merges the sparse task branch cleanly.
+        self.assertTrue((self.repo / "heavy" / "assets" / "blob.bin").is_file())
+        merged = self.cli("merge", "E4")
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        self.assertEqual((self.repo / "packages" / "feature" / "e4.txt").read_text(), "done-sparse\n")
+
 
 if __name__ == "__main__":
     unittest.main()
