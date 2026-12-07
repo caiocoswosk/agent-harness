@@ -310,3 +310,282 @@ metadata:
 | `timeout_sec` | integer | Hard lease deadline in seconds. |
 | `heartbeat_ttl_sec` | integer | Lease renewal TTL window in seconds. |
 | `metadata` | mapping | Optional extension metadata (e.g., `isolation`, `max_attempts`). |
+
+---
+
+## 7. `workflow.json` (Schema v2)
+
+Stored at `<harness_home>/workflows/<workflow_id>.json`, with immutable historical snapshots at `<harness_home>/workflows/history/<workflow_id>.v<N>.json`. Validated by `WorkflowDefinition.from_dict()` and `validate_workflow()` (`src/agent_harness/core/workflows.py`).
+
+```json
+{
+  "schema_version": 2,
+  "workflow_id": "product-feature",
+  "version": 2,
+  "description": "Gated feature lifecycle combining local docs, MCP design specs, isolated task execution, and PR delivery.",
+  "applies_to": [
+    "feature",
+    "product",
+    "redesign"
+  ],
+  "scope_guard": {
+    "description": "Warn when touching public API or billing boundaries.",
+    "forbid_categories": [
+      "breaking_api_change",
+      "new_schema_entity"
+    ],
+    "watched_paths": [
+      "openapi.yaml",
+      "migrations/**"
+    ],
+    "promote_to": "architecture-review",
+    "policy": "recommend_or_announce"
+  },
+  "stages": [
+    {
+      "id": "requirements",
+      "name": "Requirements & Design",
+      "actor": "orchestrator",
+      "mode": "interactive",
+      "capability": "L3",
+      "description": "Capture acceptance criteria in local docs and attest external design doc.",
+      "required_artifacts": [
+        "file://{{docs_dir}}/requirements/{{id}}.md",
+        "mcp://notion/specs/{{id}}"
+      ],
+      "gates": [
+        {
+          "type": "artifact_modified",
+          "uri": "file://{{docs_dir}}/requirements/{{id}}.md"
+        },
+        {
+          "type": "artifact_attested",
+          "uri": "mcp://notion/specs/{{id}}"
+        }
+      ],
+      "next": "prototype"
+    },
+    {
+      "id": "prototype",
+      "name": "Interactive Prototype",
+      "actor": "worker",
+      "mode": "isolated_worktree",
+      "capability": "L3",
+      "required_artifacts": [
+        "url://https://www.figma.com/file/{{id}}"
+      ],
+      "gates": [
+        {
+          "type": "artifact_exists",
+          "uri": "url://https://www.figma.com/file/{{id}}",
+          "require_human_approval": true
+        }
+      ],
+      "optional": true,
+      "skippable": true,
+      "on_reject": "requirements",
+      "next": "human_approval"
+    },
+    {
+      "id": "human_approval",
+      "name": "Human Sign-Off",
+      "actor": "human",
+      "gates": [
+        {
+          "type": "human_approval",
+          "mode": "cli_only",
+          "prompt": "Approve requirements and prototype before task decomposition?"
+        }
+      ],
+      "on_reject": "requirements",
+      "next": "plan_tasks"
+    },
+    {
+      "id": "plan_tasks",
+      "name": "Plan Parallel Tasks",
+      "actor": "orchestrator",
+      "capability": "L3",
+      "gates": [
+        {
+          "type": "tasks_registered_and_valid"
+        }
+      ],
+      "next": "verify"
+    },
+    {
+      "id": "verify",
+      "name": "Hybrid Verification",
+      "actor": "ci",
+      "mode": "automated",
+      "gates": [
+        {
+          "type": "receipt_valid"
+        },
+        {
+          "type": "ci_passed"
+        }
+      ],
+      "verification": {
+        "mode": "hybrid",
+        "local_commands": [
+          "python3 -m unittest discover -s tests"
+        ],
+        "ci_workflows": [
+          "ci.yml"
+        ]
+      },
+      "on_reject": "plan_tasks",
+      "next": "deliver"
+    },
+    {
+      "id": "deliver",
+      "name": "Pull-Request Delivery",
+      "actor": "orchestrator",
+      "mode": "automated",
+      "gates": [
+        {
+          "type": "all_tasks_delivered"
+        },
+        {
+          "type": "pr_merged"
+        }
+      ],
+      "delivery": {
+        "strategy": "pull-request",
+        "merge_owner": "human",
+        "dependent_policy": "wait_for_merge"
+      },
+      "next": "done"
+    }
+  ]
+}
+```
+
+### `workflow.json` Key Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | integer | Workflow schema version (`2`). |
+| `workflow_id` | string | Unique workflow identifier (`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`). |
+| `version` | integer | Monotonically incremented workflow version (`>= 1`). Auto-bumped by `workflow edit`. |
+| `description` | string | Human- and classifier-readable summary of the workflow. |
+| `applies_to` | list[str] | Intent keywords used by `classify_request()` (`item start --auto`). |
+| `scope_guard` | object \| null | Optional boundary policy (`description`, `forbid_categories`, `watched_paths`, `promote_to`, `policy`). |
+| `stages[]` | list[object] | Ordered DAG stages (`id`, `name`, `actor`, `mode`, `capability`, `required_artifacts`, `gates`, `verification`, `delivery`, `optional`, `skippable`, `next`, `on_reject`). |
+
+- **Valid `actor` values:** `"orchestrator"` \| `"worker"` \| `"human"` \| `"ci"`.
+- **Valid `mode` values:** `"interactive"` \| `"isolated_worktree"` \| `"readonly"` \| `"automated"`.
+- **Valid `gates[].type` values:** `"plan_exists"`, `"artifact_exists"`, `"artifact_modified"`, `"artifact_attested"`, `"human_approval"`, `"command"`, `"tasks_registered_and_valid"`, `"all_tasks_delivered"`, `"receipt_valid"`, `"ci_passed"`, `"pr_merged"`.
+
+---
+
+## 8. `WorkItem` (`<state_dir>/items/<ITEM_ID>.json`)
+
+Optional Level 1 state record managed by `WorkItemStore` (`src/agent_harness/core/workflows.py`).
+
+```json
+{
+  "schema_version": 1,
+  "item_id": "I01",
+  "title": "Add OAuth2 device login flow",
+  "workflow_id": "product-feature",
+  "workflow_version": 2,
+  "current_stage": "human_approval",
+  "status": "active",
+  "request": "Support OAuth2 device login flow with CLI approval",
+  "created_at": "2026-12-06T10:00:00Z",
+  "updated_at": "2026-12-06T10:25:00Z",
+  "stage_statuses": {
+    "requirements": "done",
+    "prototype": "skipped",
+    "human_approval": "active",
+    "plan_tasks": "pending",
+    "verify": "pending",
+    "deliver": "pending"
+  },
+  "completed_stages": [
+    "requirements"
+  ],
+  "skipped_stages": {
+    "prototype": "Backend-only flow; no UI mockup needed"
+  },
+  "attestations": [
+    {
+      "uri": "mcp://notion/specs/I01",
+      "attested_at": "2026-12-06T10:12:00Z",
+      "actor": "orchestrator",
+      "summary": "Reviewed OAuth2 device spec v2",
+      "version": "2"
+    }
+  ],
+  "approvals": {
+    "human_approval": {
+      "actor": "human",
+      "via": "cli",
+      "mode": "cli_only",
+      "approved_at": "2026-12-06T10:25:00Z",
+      "note": "Approved scope and API contract"
+    }
+  },
+  "baseline_hashes": {
+    "/repo/docs/requirements/I01.md": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "history": [
+    {
+      "event": "started",
+      "at": "2026-12-06T10:00:00Z",
+      "actor": "orchestrator",
+      "workflow_id": "product-feature",
+      "workflow_version": 2,
+      "stage": "requirements"
+    },
+    {
+      "event": "advanced",
+      "at": "2026-12-06T10:15:00Z",
+      "actor": "orchestrator",
+      "from_stage": "requirements",
+      "to_stage": "prototype"
+    },
+    {
+      "event": "skipped",
+      "at": "2026-12-06T10:18:00Z",
+      "actor": "orchestrator",
+      "from_stage": "prototype",
+      "to_stage": "human_approval",
+      "reason": "Backend-only flow; no UI mockup needed"
+    }
+  ],
+  "task_ids": [
+    "T01",
+    "T02"
+  ],
+  "metadata": {
+    "classification": {
+      "workflow_id": "product-feature",
+      "confidence": "high",
+      "score": 8.4,
+      "matched_signals": [
+        "applies_to:feature"
+      ]
+    }
+  }
+}
+```
+
+### `WorkItem` Key Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | integer | Work-item schema version (`1`). |
+| `item_id` | string | Unique work-item ID (default `I01`, `I02`, ... or custom `--id`). |
+| `workflow_id` / `workflow_version` | string / int | Bound workflow ID and exact immutable snapshot version (`history/<id>.v<N>.json`). |
+| `current_stage` | string | Active stage ID, or `"done"` upon completion. |
+| `status` | string | `"active"` \| `"blocked"` \| `"completed"`. |
+| `stage_statuses` | mapping | Per-stage status (`"pending"`, `"active"`, `"done"`, `"blocked"`, `"skipped"`, `"grandfathered_skipped"`). |
+| `completed_stages` | list[str] | Ordered list of completed stage IDs (preserved across `reclassify` and `migrate`). |
+| `skipped_stages` | mapping | `{stage_id: reason}` for skipped optional stages and `grandfathered_skipped` migrations. |
+| `attestations[]` | list[object] | Recorded `ArtifactAttestation` entries (`uri`, `attested_at`, `actor`, `summary`, `version`, optional `metadata`). |
+| `approvals` | mapping | `{stage_id: {actor, via, mode, approved_at, note}}` human approval records. |
+| `baseline_hashes` | mapping | `{resolved_path: sha256_hex}` snapshots captured at stage entry for `artifact_modified` checks. |
+| `history[]` | list[object] | Append-only audit log (`started`, `attested`, `approved`, `rejected`, `skipped`, `advanced`, `reclassified`, `migrated`). |
+| `task_ids` | list[str] | Linked Level 2 task IDs (`docs/tasks/<ID>.md`). |
