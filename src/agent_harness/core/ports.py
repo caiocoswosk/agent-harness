@@ -356,6 +356,25 @@ class VerificationReceipt:
         object.__setattr__(self, "exit_codes", _to_int_tuple(self.exit_codes))
         object.__setattr__(self, "ci_evidence", _freeze_mapping(self.ci_evidence))
 
+    def __repr__(self) -> str:
+        parts = [
+            f"task_id={self.task_id!r}",
+            f"agent_id={self.agent_id!r}",
+            f"attempt={self.attempt!r}",
+            f"verified_at={self.verified_at!r}",
+            f"head_sha={self.head_sha!r}",
+            f"tree_sha={self.tree_sha!r}",
+            f"commands={self.commands!r}",
+            f"passed={self.passed!r}",
+            f"exit_codes={self.exit_codes!r}",
+            f"worktree_path={self.worktree_path!r}",
+            f"hmac_sha256={self.hmac_sha256!r}",
+            f"summary={self.summary!r}",
+        ]
+        if self.ci_evidence:
+            parts.append(f"ci_evidence={_unfreeze_value(self.ci_evidence)!r}")
+        return f"VerificationReceipt({', '.join(parts)})"
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "task_id": self.task_id,
