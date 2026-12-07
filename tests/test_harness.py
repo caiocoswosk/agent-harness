@@ -524,7 +524,7 @@ class TestStateRelocation(unittest.TestCase):
 
 
 class RuntimeAdapterModelTests(unittest.TestCase):
-    """T59: versionless selector routing via core/capability.py + optional gitignored .harness/local.json overrides."""
+    """V2-16: 100% vendor-agnostic inherit fallback + optional gitignored .harness/local.json overrides."""
 
     def test_default_routing_uses_versionless_selectors_and_local_overrides(self) -> None:
         from agent_harness import cli
@@ -539,34 +539,90 @@ class RuntimeAdapterModelTests(unittest.TestCase):
                 "verify_commands:\n  - \"true\"\ndod:\n  - \"ok\"\nplan_doc: docs/plans/p.md\n---\n",
                 encoding="utf-8",
             )
+            # Without a registered RuntimeMenu or local.json overrides, ALL runtimes fall back to universal `inherit`.
             _, routing = cli.load_tasks_and_routing(tmp_root)
             models_med = cli.resolve_models_for_effort(routing, "medium")
-            self.assertEqual(cli.resolve_models_for_effort(routing, "low")["claude_code"], "haiku")
-            self.assertEqual(models_med["claude_code"], "sonnet")
-            self.assertEqual(cli.resolve_models_for_effort(routing, "high")["claude_code"], "sonnet")
-            self.assertEqual(cli.resolve_models_for_effort(routing, "low")["antigravity"], "flash")
-            self.assertEqual(models_med["antigravity"], "pro")
+            self.assertEqual(cli.resolve_models_for_effort(routing, "low")["claude_code"], "inherit")
+            self.assertEqual(models_med["claude_code"], "inherit")
+            self.assertEqual(cli.resolve_models_for_effort(routing, "high")["claude_code"], "inherit")
+            self.assertEqual(cli.resolve_models_for_effort(routing, "low")["antigravity"], "inherit")
+            self.assertEqual(models_med["antigravity"], "inherit")
             self.assertEqual(cli.model_for_runtime({"current_models": models_med}, "unknown_rt"), "inherit")
             self.assertEqual(cli.compute_escalated_effort(routing, "low", 2), "medium")
 
-            # L5 resolves to opus (claude_code) / inherit (antigravity), L1 resolves to haiku / flash_lite.
+            # Explicit `.harness/local.json` selector_overrides route L1-L5 per runtime without hardcoded vendor tables.
+            (tmp_root / ".harness" / "local.json").write_text(
+                json.dumps(
+                    {
+                        "capability": {
+                            "selector_overrides": {
+                                "claude_code": {
+                                    "tier_eco": {"model_class": "economy", "can_override_effort": True},
+                                    "tier_std": {"model_class": "standard", "can_override_effort": True},
+                                    "tier_top": {"model_class": "frontier", "can_override_effort": True},
+                                },
+                                "antigravity": {
+                                    "tier_lite": {
+                                        "model_class": "economy",
+                                        "fixed_effort": "low",
+                                        "can_override_effort": False,
+                                    },
+                                    "tier_fast": {
+                                        "model_class": "economy",
+                                        "fixed_effort": "high",
+                                        "can_override_effort": False,
+                                    },
+                                    "tier_deep": {
+                                        "model_class": "standard",
+                                        "fixed_effort": "high",
+                                        "can_override_effort": False,
+                                    },
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _, override_routing = cli.load_tasks_and_routing(tmp_root)
+            self.assertEqual(cli.resolve_models_for_effort(override_routing, "low")["claude_code"], "tier_eco")
+            self.assertEqual(cli.resolve_models_for_effort(override_routing, "medium")["claude_code"], "tier_std")
+            self.assertEqual(cli.resolve_models_for_effort(override_routing, "high")["claude_code"], "tier_std")
+            self.assertEqual(cli.resolve_models_for_effort(override_routing, "low")["antigravity"], "tier_fast")
+            self.assertEqual(cli.resolve_models_for_effort(override_routing, "medium")["antigravity"], "tier_deep")
+
             cfg = cli._capability_config(tmp_root)
-            l5_lvl, l5_models = cli.resolve_models_for_task(routing, {"id": "X5", "capability": "L5", "effort": "high"}, 1, "high", cfg=cfg)
+            l5_lvl, l5_models = cli.resolve_models_for_task(
+                override_routing, {"id": "X5", "capability": "L5", "effort": "high"}, 1, "high", cfg=cfg
+            )
             self.assertEqual(l5_lvl, "L5")
-            self.assertEqual(l5_models["claude_code"], "opus")
+            self.assertEqual(l5_models["claude_code"], "tier_top")
             self.assertEqual(l5_models["antigravity"], "inherit")
-            l1_lvl, l1_models = cli.resolve_models_for_task(routing, {"id": "X1", "capability": "L1", "effort": "low"}, 1, "low", cfg=cfg)
+            l1_lvl, l1_models = cli.resolve_models_for_task(
+                override_routing, {"id": "X1", "capability": "L1", "effort": "low"}, 1, "low", cfg=cfg
+            )
             self.assertEqual(l1_lvl, "L1")
-            self.assertEqual(l1_models["claude_code"], "haiku")
-            self.assertEqual(l1_models["antigravity"], "flash_lite")
+            self.assertEqual(l1_models["claude_code"], "tier_eco")
+            self.assertEqual(l1_models["antigravity"], "tier_lite")
 
             # Optional gitignored .harness/local.json runtime_adapters override still works per runtime.
             (tmp_root / ".harness" / "local.json").write_text(
                 json.dumps(
                     {
+                        "capability": {
+                            "selector_overrides": {
+                                "antigravity": {
+                                    "tier_fast": {
+                                        "model_class": "economy",
+                                        "fixed_effort": "high",
+                                        "can_override_effort": False,
+                                    },
+                                }
+                            }
+                        },
                         "runtime_adapters": {
                             "claude_code": {"low": "local-fast", "medium": "local-mid", "high": "local-max"}
-                        }
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -574,8 +630,7 @@ class RuntimeAdapterModelTests(unittest.TestCase):
             _, local_routing = cli.load_tasks_and_routing(tmp_root)
             self.assertEqual(cli.resolve_models_for_effort(local_routing, "medium")["claude_code"], "local-mid")
             self.assertEqual(cli.resolve_models_for_effort(local_routing, "high")["claude_code"], "local-max")
-            # Non-overridden runtime keeps built-in versionless selector.
-            self.assertEqual(cli.resolve_models_for_effort(local_routing, "low")["antigravity"], "flash")
+            self.assertEqual(cli.resolve_models_for_effort(local_routing, "low")["antigravity"], "tier_fast")
 
 
 class TestT58CliCoreCutover(unittest.TestCase):
@@ -982,21 +1037,57 @@ class TestT59CapabilityGateCli(unittest.TestCase):
             plan_lines.append(f"## Task `{tid}` — Task {tid}\n")
         (root / "docs" / "plans" / "p9.md").write_text("\n".join(plan_lines), encoding="utf-8")
 
+    def _write_local_selector_overrides(self) -> None:
+        (self.tmp / ".harness" / "local.json").write_text(
+            json.dumps(
+                {
+                    "capability": {
+                        "selector_overrides": {
+                            "claude_code": {
+                                "tier_eco": {"model_class": "economy", "can_override_effort": True},
+                                "tier_std": {"model_class": "standard", "can_override_effort": True},
+                                "tier_top": {"model_class": "frontier", "can_override_effort": True},
+                            },
+                            "antigravity": {
+                                "tier_lite": {
+                                    "model_class": "economy",
+                                    "fixed_effort": "low",
+                                    "can_override_effort": False,
+                                },
+                                "tier_fast": {
+                                    "model_class": "economy",
+                                    "fixed_effort": "high",
+                                    "can_override_effort": False,
+                                },
+                                "tier_deep": {
+                                    "model_class": "standard",
+                                    "fixed_effort": "high",
+                                    "can_override_effort": False,
+                                },
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
     def test_next_and_claim_capability_insufficient_cost_ceiling_and_allow_overcost(self) -> None:
-        # 1. Antigravity neon:medium can dispatch L1 (flash_lite) and L3 (inherit), but NOT L5.
-        nxt = self._run("next", "--runtime", "antigravity", "--session", "neon:medium", "--json", now="2026-12-01T10:00:00Z")
+        self._write_local_selector_overrides()
+        # 1. Configured antigravity standard:medium can dispatch L1 (tier_lite) and L3 (inherit), but NOT L5.
+        nxt = self._run("next", "--runtime", "antigravity", "--session", "standard:medium", "--json", now="2026-12-01T10:00:00Z")
         self.assertEqual(nxt.returncode, 0, msg=nxt.stderr)
         data = json.loads(nxt.stdout)
         ready_by_id = {t["id"]: t for t in data["ready_wave"]}
         self.assertEqual(set(ready_by_id), {"T01", "T02"})
-        self.assertEqual(ready_by_id["T01"]["recommended_model"], "flash_lite")
+        self.assertEqual(ready_by_id["T01"]["recommended_model"], "tier_lite")
         self.assertEqual(ready_by_id["T02"]["recommended_model"], "inherit")
         self.assertTrue(ready_by_id["T02"]["grant_id"].startswith("gr_"))
         blocked = {b["id"]: b for b in data["blocked_by_capability"]}
         self.assertEqual(set(blocked), {"T03"})
         self.assertEqual(blocked["T03"]["code"], "CAPABILITY_INSUFFICIENT")
 
-        c_l5 = self._run("claim", "T03", "--agent", "ag-3", "--runtime", "antigravity", "--session", "neon:medium")
+        c_l5 = self._run("claim", "T03", "--agent", "ag-3", "--runtime", "antigravity", "--session", "standard:medium")
         self.assertEqual(c_l5.returncode, 2)
         self.assertIn("CAPABILITY_INSUFFICIENT", c_l5.stderr)
 
@@ -1033,8 +1124,9 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         self.assertIn("INHERIT_UNVERIFIED", c.stderr)
 
     def test_dispatch_grant_verification_drift_expiry_tamper_and_success(self) -> None:
+        self._write_local_selector_overrides()
         t0 = "2026-12-01T10:00:00Z"
-        nxt = self._run("next", "--runtime", "claude_code", "--session", "sonnet:high", "--json", now=t0)
+        nxt = self._run("next", "--runtime", "claude_code", "--session", "standard:high", "--json", now=t0)
         self.assertEqual(nxt.returncode, 0, msg=nxt.stderr)
         t02_item = next(t for t in json.loads(nxt.stdout)["ready_wave"] if t["id"] == "T02")
         grant_id = t02_item["grant_id"]
@@ -1047,7 +1139,7 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         # Mid-session model switch -> SESSION_DRIFT_DETECTED (exit 2)
         drift = self._run(
             "claim", "T02", "--agent", "ag-2", "--runtime", "claude_code",
-            "--session", "haiku:low", "--grant", grant_id, now="2026-12-01T10:00:10Z",
+            "--session", "economy:low", "--grant", grant_id, now="2026-12-01T10:00:10Z",
         )
         self.assertEqual(drift.returncode, 2)
         self.assertIn("SESSION_DRIFT_DETECTED", drift.stderr)
@@ -1055,16 +1147,16 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         # Expired grant (> 120s TTL) -> GRANT_EXPIRED (exit 2)
         expired = self._run(
             "claim", "T02", "--agent", "ag-2", "--runtime", "claude_code",
-            "--session", "sonnet:high", "--grant", grant_id, now="2026-12-01T10:05:00Z",
+            "--session", "standard:high", "--grant", grant_id, now="2026-12-01T10:05:00Z",
         )
         self.assertEqual(expired.returncode, 2)
         self.assertIn("GRANT_EXPIRED", expired.stderr)
 
         # Tampered inline JSON grant -> GRANT_INVALID_SIGNATURE (exit 2)
-        tampered = dict(grant_dict, selector="opus")
+        tampered = dict(grant_dict, selector="tier_top")
         bad_sig = self._run(
             "claim", "T02", "--agent", "ag-2", "--runtime", "claude_code",
-            "--session", "sonnet:high", "--grant", json.dumps(tampered), now="2026-12-01T10:00:20Z",
+            "--session", "standard:high", "--grant", json.dumps(tampered), now="2026-12-01T10:00:20Z",
         )
         self.assertEqual(bad_sig.returncode, 2)
         self.assertIn("GRANT_INVALID_SIGNATURE", bad_sig.stderr)
@@ -1072,7 +1164,7 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         # Task mismatch -> GRANT_TASK_MISMATCH (exit 2)
         mismatch = self._run(
             "claim", "T01", "--agent", "ag-1", "--runtime", "claude_code",
-            "--session", "sonnet:high", "--grant", json.dumps(grant_dict), now="2026-12-01T10:00:20Z",
+            "--session", "standard:high", "--grant", json.dumps(grant_dict), now="2026-12-01T10:00:20Z",
         )
         self.assertEqual(mismatch.returncode, 2)
         self.assertIn("GRANT_TASK_MISMATCH", mismatch.stderr)
@@ -1080,45 +1172,51 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         # Unchanged live session within TTL -> claim succeeds (exit 0)
         ok = self._run(
             "claim", "T02", "--agent", "ag-2", "--runtime", "claude_code",
-            "--session", "sonnet:high", "--grant", grant_id, now="2026-12-01T10:00:30Z",
+            "--session", "standard:high", "--grant", grant_id, now="2026-12-01T10:00:30Z",
         )
         self.assertEqual(ok.returncode, 0, msg=ok.stderr)
         cdata = json.loads(ok.stdout)
         self.assertEqual(cdata["lease"]["grant_id"], grant_id)
-        self.assertEqual(cdata["lease"]["selector"], "sonnet")
+        self.assertEqual(cdata["lease"]["selector"], "tier_std")
 
     def test_transcript_env_overrides_declared_session_model(self) -> None:
         tp = self.tmp / "transcript.jsonl"
-        tp.write_text(json.dumps({"model": "hydrogen", "reasoning_effort": "low"}) + "\n", encoding="utf-8")
+        tp.write_text(json.dumps({"model": "mini-model", "reasoning_effort": "low"}) + "\n", encoding="utf-8")
 
         nxt = self._run(
-            "next", "--runtime", "generic", "--session", "carbon:high", "--json",
+            "next", "--runtime", "generic", "--session", "ultra-model:high", "--json",
             env={"HARNESS_TRANSCRIPT_PATH": str(tp)},
         )
         self.assertEqual(nxt.returncode, 0, msg=nxt.stderr)
         data = json.loads(nxt.stdout)
         self.assertEqual(data["session"]["session_source"], "transcript")
-        self.assertEqual(data["session"]["parent_model"], "hydrogen")
+        self.assertEqual(data["session"]["parent_model"], "mini-model")
         self.assertEqual([t["id"] for t in data["ready_wave"]], ["T01"])
         self.assertEqual({b["id"] for b in data["blocked_by_capability"]}, {"T02", "T03"})
 
         c = self._run(
-            "claim", "T02", "--agent", "ag-2", "--runtime", "generic", "--session", "carbon:high",
+            "claim", "T02", "--agent", "ag-2", "--runtime", "generic", "--session", "ultra-model:high",
             env={"HARNESS_TRANSCRIPT_PATH": str(tp)},
         )
         self.assertEqual(c.returncode, 2)
         self.assertIn("CAPABILITY_INSUFFICIENT", c.stderr)
 
     def test_dispatch_prompt_three_stage_cognitive_escalation_and_status(self) -> None:
+        # Without menu/overrides, status falls back cleanly to universal `inherit`.
+        st_default = self._run("status")
+        self.assertEqual(st_default.returncode, 0, msg=st_default.stderr)
+        self.assertIn("`inherit`", st_default.stdout)
+
+        self._write_local_selector_overrides()
         # Stage 1 (attempt 1, L3)
-        dp1 = self._run("dispatch-prompt", "T02", "--runtime", "claude_code", "--session", "sonnet:high", now="2026-12-01T10:00:00Z")
+        dp1 = self._run("dispatch-prompt", "T02", "--runtime", "claude_code", "--session", "standard:high", now="2026-12-01T10:00:00Z")
         self.assertEqual(dp1.returncode, 0, msg=dp1.stderr)
         self.assertIn("Escalation Stage 1/3: Direct", dp1.stdout)
-        self.assertIn("`sonnet`", dp1.stdout)
+        self.assertIn("`tier_std`", dp1.stdout)
         self.assertIn("--grant gr_", dp1.stdout)
 
         # Blocked dispatch-prompt on insufficient session exits 2
-        dp_blk = self._run("dispatch-prompt", "T03", "--runtime", "antigravity", "--session", "neon:medium")
+        dp_blk = self._run("dispatch-prompt", "T03", "--runtime", "antigravity", "--session", "standard:medium")
         self.assertEqual(dp_blk.returncode, 2)
         self.assertIn("CAPABILITY_INSUFFICIENT", dp_blk.stderr)
 
@@ -1136,13 +1234,13 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         self.assertIn("Escalation Stage 2/3: Diagnostic + Diff/Stderr", dp2.stdout)
         self.assertIn("E_ASSERT", dp2.stdout)
 
-        # Claim + fail attempt 2 -> escalates L4 -> L5 (claude_code -> opus, antigravity -> inherit), stage 3 (Surgical Containment)
+        # Claim + fail attempt 2 -> escalates L4 -> L5 (claude_code -> tier_top, antigravity -> inherit), stage 3 (Surgical Containment)
         self.assertEqual(self._run("claim", "T02", "--agent", "a2", "--runtime", "claude_code").returncode, 0)
         f2 = self._run("fail", "T02", "--agent", "a2", "--reason", "still failing", "--error-sig", "E_ASSERT")
         self.assertEqual(f2.returncode, 0, msg=f2.stderr)
         f2_data = json.loads(f2.stdout)
         self.assertEqual(f2_data["next_capability"], "L5")
-        self.assertEqual(f2_data["next_models"]["claude_code"], "opus")
+        self.assertEqual(f2_data["next_models"]["claude_code"], "tier_top")
         self.assertEqual(f2_data["next_models"]["antigravity"], "inherit")
         self.assertEqual(f2_data["escalation"]["stage"], 3)
         self.assertEqual(f2_data["escalation"]["mode"], "surgical_containment")
@@ -1150,14 +1248,14 @@ class TestT59CapabilityGateCli(unittest.TestCase):
         dp3 = self._run("dispatch-prompt", "T02", "--runtime", "claude_code")
         self.assertEqual(dp3.returncode, 0, msg=dp3.stderr)
         self.assertIn("Escalation Stage 3/3: Surgical Containment", dp3.stdout)
-        self.assertIn("`opus`", dp3.stdout)
+        self.assertIn("`tier_top`", dp3.stdout)
 
-        # Status renders versionless selectors (haiku/opus, flash_lite/inherit)
+        # Status renders configured selectors (tier_eco/tier_top, tier_lite/inherit)
         st = self._run("status")
         self.assertEqual(st.returncode, 0, msg=st.stderr)
-        self.assertIn("`haiku`", st.stdout)
-        self.assertIn("`flash_lite`", st.stdout)
-        self.assertIn("`opus`", st.stdout)
+        self.assertIn("`tier_eco`", st.stdout)
+        self.assertIn("`tier_lite`", st.stdout)
+        self.assertIn("`tier_top`", st.stdout)
 
 
 class TestV207WorkflowsItemsGuideAndSetupCli(unittest.TestCase):

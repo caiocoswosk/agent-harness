@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "description": "Vendor-neutral 2D (model_class x reasoning_effort) capability matrix, cost optimizer weights, family-token classifier, and local override schema.",
+  "description": "100% vendor-agnostic 2D (model_class x reasoning_effort) capability matrix, budget profiles, generic structural size/tier fallback tokens, and local override schema.",
   "classes": [
     "economy",
     "standard",
@@ -107,6 +107,65 @@
       "cost_weight": 25.0
     }
   },
+  "budget_profiles": {
+    "budget": {
+      "description": "Cost-conscious policy: tighter cost ceilings; blocks frontier tier unless allow_overcost is enabled.",
+      "forbid_classes": [
+        "frontier"
+      ],
+      "cost_ceilings": {
+        "L1": 2.0,
+        "L2": 3.0,
+        "L3": 5.0,
+        "L4": 8.0,
+        "L5": 8.0
+      },
+      "preferred_pairs": {},
+      "prefer_order": false
+    },
+    "balanced": {
+      "description": "Default 2D policy: L1-L2 -> economy, L3-L4 -> standard, L5 -> frontier.",
+      "forbid_classes": [],
+      "cost_ceilings": {
+        "L1": 3.0,
+        "L2": 5.0,
+        "L3": 8.0,
+        "L4": 25.0,
+        "L5": 25.0
+      },
+      "preferred_pairs": {},
+      "prefer_order": false
+    },
+    "quality": {
+      "description": "Maximum quality policy: unlocks standard:high and frontier starting at L3/L4.",
+      "forbid_classes": [],
+      "cost_ceilings": {
+        "L1": 5.0,
+        "L2": 8.0,
+        "L3": 15.0,
+        "L4": 25.0,
+        "L5": 25.0
+      },
+      "preferred_pairs": {
+        "L3": [
+          "standard:high",
+          "frontier:medium",
+          "frontier:low",
+          "standard:medium"
+        ],
+        "L4": [
+          "frontier:medium",
+          "frontier:high",
+          "standard:high"
+        ],
+        "L5": [
+          "frontier:high",
+          "standard:high"
+        ]
+      },
+      "prefer_order": true
+    }
+  },
   "classifier": {
     "default_class": "standard",
     "precedence": [
@@ -119,29 +178,28 @@
         "economy",
         "lite",
         "mini",
-        "flash",
-        "haiku",
-        "hydrogen",
         "small",
+        "fast",
         "nano",
-        "fast"
+        "tiny",
+        "micro"
       ],
       "frontier": [
         "frontier",
-        "opus",
-        "pro",
+        "large",
         "ultra",
-        "carbon",
-        "o3",
-        "r1",
-        "flagship"
+        "max",
+        "flagship",
+        "heavy",
+        "reasoning"
       ],
       "standard": [
         "standard",
-        "sonnet",
-        "neon",
         "balanced",
-        "default"
+        "default",
+        "medium",
+        "core",
+        "base"
       ]
     }
   },
@@ -190,6 +248,7 @@
     "file": ".harness/local.json",
     "section": "capability",
     "properties": {
+      "budget_profile": "budget | balanced | quality (default: balanced)",
       "model_overrides": "Mapping of model name or glob pattern -> economy | standard | frontier",
       "selector_overrides": "Mapping of runtime -> selector_name -> {model_class, fixed_effort, can_override_effort}",
       "top_tier_class": "frontier | standard (set to standard when frontier tier is unavailable)",
@@ -198,6 +257,7 @@
       "runtime_adapters": "Optional top-level per-runtime effort -> model display overrides (gitignored .harness/local.json only)"
     },
     "env_vars": {
+      "HARNESS_BUDGET_PROFILE": "Override active budget profile (budget | balanced | quality)",
       "HARNESS_SESSION": "Live session spec formatted as <model>:<effort>",
       "HARNESS_SESSION_MODEL": "Live session model identifier",
       "HARNESS_SESSION_EFFORT": "Live session reasoning effort (low | medium | high)",
