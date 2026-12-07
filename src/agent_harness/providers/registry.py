@@ -1,12 +1,14 @@
 """
 URI-based Dependency Inversion Provider Registry for Harness v2.
 
-Resolves `TaskBoardProvider` and `LeaseCoordinator` adapters from URIs without
-coupling `.harness/core/` to concrete storage backends:
-  - Built-in schemes: `markdown://docs/tasks`, `git://origin` (lazy-loaded)
+Resolves `TaskBoardProvider`, `LeaseCoordinator`, `DeliveryProvider`, and
+`CiProvider` adapters from URIs without coupling `.harness/core/` to concrete
+storage, hosting, or CI backends:
+  - Built-in schemes: `markdown://docs/tasks`, `git://origin`, `github://`
   - Dynamic plugins: `plugin://module.path:ClassName[/target][?key=val]`
   - Configuration precedence: explicit URI > env (`HARNESS_BOARD`,
-    `HARNESS_COORDINATOR`) > `.harness/local.json` > zero-DB defaults.
+    `HARNESS_COORDINATOR`, `HARNESS_DELIVERY`, `HARNESS_CI`) >
+    `.harness/local.json` > defaults.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qsl
 
 from agent_harness.core.ports import (
+    CiProvider,
+    DeliveryProvider,
     LeaseCoordinator,
     ProviderConfigError,
     TaskBoardProvider,
@@ -31,9 +35,13 @@ from agent_harness.core.ports import (
 
 DEFAULT_BOARD_URI = "markdown://docs/tasks"
 DEFAULT_COORDINATOR_URI = "git://origin"
+DEFAULT_DELIVERY_URI = "github://"
+DEFAULT_CI_URI = "github://"
 
 ENV_BOARD_URI = "HARNESS_BOARD"
 ENV_COORDINATOR_URI = "HARNESS_COORDINATOR"
+ENV_DELIVERY_URI = "HARNESS_DELIVERY"
+ENV_CI_URI = "HARNESS_CI"
 LOCAL_CONFIG_REL = pathlib.Path(".harness") / "local.json"
 
 _SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
@@ -224,16 +232,21 @@ def _missing_protocol_members(instance: Any, protocol_cls: type) -> list[str]:
 
 class PluginRegistry:
     """
-    Registry resolving `TaskBoardProvider` and `LeaseCoordinator` implementations
-    from built-in schemes (`markdown://`, `git://`) or external `plugin://` URIs.
+    Registry resolving `TaskBoardProvider`, `LeaseCoordinator`, `DeliveryProvider`,
+    and `CiProvider` implementations from built-in schemes (`markdown://`,
+    `git://`, `github://`) or external `plugin://` URIs.
     """
 
     def __init__(self, *, register_builtins: bool = True) -> None:
         self._board_schemes: dict[str, ProviderFactory] = {}
         self._coordinator_schemes: dict[str, ProviderFactory] = {}
+        self._delivery_schemes: dict[str, ProviderFactory] = {}
+        self._ci_schemes: dict[str, ProviderFactory] = {}
         if register_builtins:
             self.register_board("markdown", "agent_harness.providers.markdown_board:MarkdownBoardProvider")
             self.register_coordinator("git", "agent_harness.providers.git_branch_lease:GitBranchLeaseCoordinator")
+            self.register_delivery("github", "agent_harness.providers.github_delivery:GitHubDeliveryProvider")
+            self.register_ci("github", "agent_harness.providers.github_delivery:GitHubCiProvider")
 
     def register_board(self, scheme: str, factory: ProviderFactory) -> None:
         """Register a `TaskBoardProvider` factory or lazy `'module:Class'` string for a scheme."""
@@ -249,6 +262,20 @@ class PluginRegistry:
             raise ProviderConfigError(f"Invalid coordinator scheme name: {scheme!r}")
         self._coordinator_schemes[key] = factory
 
+    def register_delivery(self, scheme: str, factory: ProviderFactory) -> None:
+        """Register a `DeliveryProvider` factory or lazy `'module:Class'` string for a scheme."""
+        key = scheme.strip().lower()
+        if not _SCHEME_RE.match(key) or key == "plugin":
+            raise ProviderConfigError(f"Invalid delivery scheme name: {scheme!r}")
+        self._delivery_schemes[key] = factory
+
+    def register_ci(self, scheme: str, factory: ProviderFactory) -> None:
+        """Register a `CiProvider` factory or lazy `'module:Class'` string for a scheme."""
+        key = scheme.strip().lower()
+        if not _SCHEME_RE.match(key) or key == "plugin":
+            raise ProviderConfigError(f"Invalid CI scheme name: {scheme!r}")
+        self._ci_schemes[key] = factory
+
     @property
     def board_schemes(self) -> tuple[str, ...]:
         return tuple(sorted(self._board_schemes))
@@ -256,6 +283,14 @@ class PluginRegistry:
     @property
     def coordinator_schemes(self) -> tuple[str, ...]:
         return tuple(sorted(self._coordinator_schemes))
+
+    @property
+    def delivery_schemes(self) -> tuple[str, ...]:
+        return tuple(sorted(self._delivery_schemes))
+
+    @property
+    def ci_schemes(self) -> tuple[str, ...]:
+        return tuple(sorted(self._ci_schemes))
 
     def _resolve_factory(
         self,
@@ -334,6 +369,62 @@ class PluginRegistry:
             )
         return instance
 
+    def create_delivery(
+        self,
+        uri: str,
+        *,
+        root: pathlib.Path | str | None = None,
+        **kwargs: Any,
+    ) -> DeliveryProvider:
+        """Instantiate and validate a `DeliveryProvider` from a URI."""
+        parsed = parse_provider_uri(uri)
+        factory = self._resolve_factory(parsed, self._delivery_schemes, "delivery")
+        root_path = pathlib.Path(root) if root is not None else None
+        try:
+            instance = _instantiate_provider(factory, parsed, root=root_path, **kwargs)
+        except ProviderConfigError:
+            raise
+        except Exception as exc:
+            raise ProviderConfigError(
+                f"Failed to instantiate delivery provider for {uri!r}: {exc}"
+            ) from exc
+
+        if not isinstance(instance, DeliveryProvider):
+            missing = _missing_protocol_members(instance, DeliveryProvider)
+            raise ProviderConfigError(
+                f"Provider from {uri!r} ({type(instance).__name__}) does not implement "
+                f"DeliveryProvider; missing methods: {missing}"
+            )
+        return instance
+
+    def create_ci(
+        self,
+        uri: str,
+        *,
+        root: pathlib.Path | str | None = None,
+        **kwargs: Any,
+    ) -> CiProvider:
+        """Instantiate and validate a `CiProvider` from a URI."""
+        parsed = parse_provider_uri(uri)
+        factory = self._resolve_factory(parsed, self._ci_schemes, "ci")
+        root_path = pathlib.Path(root) if root is not None else None
+        try:
+            instance = _instantiate_provider(factory, parsed, root=root_path, **kwargs)
+        except ProviderConfigError:
+            raise
+        except Exception as exc:
+            raise ProviderConfigError(
+                f"Failed to instantiate CI provider for {uri!r}: {exc}"
+            ) from exc
+
+        if not isinstance(instance, CiProvider):
+            missing = _missing_protocol_members(instance, CiProvider)
+            raise ProviderConfigError(
+                f"Provider from {uri!r} ({type(instance).__name__}) does not implement "
+                f"CiProvider; missing methods: {missing}"
+            )
+        return instance
+
 
 def resolve_provider_uris(
     root: pathlib.Path | str | None = None,
@@ -370,6 +461,41 @@ def resolve_provider_uris(
     return board_uri, coord_uri
 
 
+def resolve_delivery_and_ci_uris(
+    root: pathlib.Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """
+    Resolve `(delivery_uri, ci_uri)` using canonical precedence:
+      1. Environment variables `HARNESS_DELIVERY` and `HARNESS_CI`
+      2. `.harness/local.json` (`delivery_uri` / `ci_uri` or `providers.{delivery,ci}`)
+      3. Built-in defaults (`github://`, `github://`)
+    """
+    environ = os.environ if env is None else env
+    local_delivery: str | None = None
+    local_ci: str | None = None
+
+    if root is not None:
+        cfg_path = pathlib.Path(root) / LOCAL_CONFIG_REL
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ProviderConfigError(f"Failed to parse {cfg_path}: {exc}") from exc
+            if isinstance(data, dict):
+                providers_cfg = data.get("providers")
+                if isinstance(providers_cfg, dict):
+                    local_delivery = providers_cfg.get("delivery")
+                    local_ci = providers_cfg.get("ci")
+                local_delivery = data.get("delivery_uri") or local_delivery
+                local_ci = data.get("ci_uri") or local_ci
+
+    delivery_uri = environ.get(ENV_DELIVERY_URI) or local_delivery or DEFAULT_DELIVERY_URI
+    ci_uri = environ.get(ENV_CI_URI) or local_ci or DEFAULT_CI_URI
+    return delivery_uri, ci_uri
+
+
 _DEFAULT_REGISTRY = PluginRegistry()
 
 
@@ -402,3 +528,31 @@ def load_lease_coordinator(
     resolved_uri = uri or resolve_provider_uris(root=root)[1]
     reg = registry or _DEFAULT_REGISTRY
     return reg.create_coordinator(resolved_uri, root=root, **kwargs)
+
+
+def load_delivery_provider(
+    uri: str | None = None,
+    *,
+    root: pathlib.Path | str | None = None,
+    registry: PluginRegistry | None = None,
+    env: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> DeliveryProvider:
+    """Convenience helper to resolve and instantiate the configured `DeliveryProvider`."""
+    resolved_uri = uri or resolve_delivery_and_ci_uris(root=root, env=env)[0]
+    reg = registry or _DEFAULT_REGISTRY
+    return reg.create_delivery(resolved_uri, root=root, **kwargs)
+
+
+def load_ci_provider(
+    uri: str | None = None,
+    *,
+    root: pathlib.Path | str | None = None,
+    registry: PluginRegistry | None = None,
+    env: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> CiProvider:
+    """Convenience helper to resolve and instantiate the configured `CiProvider`."""
+    resolved_uri = uri or resolve_delivery_and_ci_uris(root=root, env=env)[1]
+    reg = registry or _DEFAULT_REGISTRY
+    return reg.create_ci(resolved_uri, root=root, **kwargs)
