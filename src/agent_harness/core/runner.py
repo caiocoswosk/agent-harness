@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -27,6 +28,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,7 +36,14 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import AbstractSet, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .glob_match import normalize_pattern, owned_sets_overlap, path_matches_any
+from .glob_match import (
+    atomic_write_json,
+    glob_base_prefix,
+    is_glob,
+    normalize_pattern,
+    owned_sets_overlap,
+    path_matches_any,
+)
 from .ports import (
     DispatchGrant,
     HarnessError,
@@ -57,6 +66,19 @@ ENV_RUNNER_CMD = "HARNESS_RUNNER_CMD"
 ENV_RUNNER_PROFILE = "HARNESS_RUNNER_PROFILE"
 LOCAL_CONFIG_REL = pathlib.Path(".harness") / "local.json"
 DEFAULT_WORKTREES_DIR = ".worktrees"
+DEFAULT_SPARSE_FILE_THRESHOLD = 5000
+DEFAULT_SPARSE_SIZE_MB_THRESHOLD = 250.0
+WORKTREE_MODES: tuple[str, ...] = ("auto", "full", "sparse")
+REPO_METRICS_FILENAME = "repo-metrics.json"
+DEPS_SNAPSHOTS_DIRNAME = "deps"
+SHARED_CACHE_ENV_VARS: tuple[str, ...] = (
+    "NPM_CONFIG_CACHE",
+    "UV_CACHE_DIR",
+    "CARGO_TARGET_DIR",
+    "GOMODCACHE",
+)
+_LFS_FILTER_RE = re.compile(r"(?:^|\s)filter=lfs(?:\s|$)")
+_GIT_LFS_SKIP_ENV: Mapping[str, str] = MappingProxyType({"GIT_LFS_SKIP_SMUDGE": "1"})
 
 # Paths whose ownership forbids symlinking root node_modules / .venv into a task worktree.
 LOCKFILE_OWNERSHIP_SENTINELS: tuple[str, ...] = (
@@ -72,6 +94,24 @@ VENV_OWNERSHIP_SENTINELS: tuple[str, ...] = (
     "poetry.lock",
     "requirements.txt",
     ".venv",
+)
+DEP_SNAPSHOT_SPECS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {
+        "node_modules": MappingProxyType(
+            {
+                "lockfiles": ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
+                "manifests": ("package.json",),
+                "sentinels": LOCKFILE_OWNERSHIP_SENTINELS,
+            }
+        ),
+        ".venv": MappingProxyType(
+            {
+                "lockfiles": ("uv.lock", "poetry.lock", "requirements.txt"),
+                "manifests": ("pyproject.toml",),
+                "sentinels": VENV_OWNERSHIP_SENTINELS,
+            }
+        ),
+    }
 )
 
 # Declarative env-var auto-detection order for popular agent runtimes.
@@ -105,6 +145,7 @@ _RUNTIME_ALIASES: Mapping[str, str] = MappingProxyType(
 )
 
 _GIT_WORKTREE_LOCK = threading.Lock()
+_DEP_SNAPSHOT_LOCK = threading.Lock()
 
 
 class RunnerConfigError(HarnessError):
@@ -128,13 +169,19 @@ def _run_git(
     cwd: pathlib.Path,
     *args: str,
     timeout: float = 30.0,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    proc_env: dict[str, str] | None = None
+    if env is not None:
+        proc_env = os.environ.copy()
+        proc_env.update(env)
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=proc_env,
     )
 
 
@@ -539,8 +586,68 @@ def select_conflict_free_wave(
 
 
 # ---------------------------------------------------------------------------
-# Fast Worktree Provisioning & Automatic node_modules Symlinking
+# Adaptive Isolation Engine: Dynamic HEAD Metrics, Sparse-Worktrees & Deps
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RepoMetrics:
+    """Dynamic repository size and Git LFS metrics cached per `HEAD` SHA."""
+
+    head_sha: str
+    tracked_files: int
+    estimated_size_bytes: int
+    estimated_size_mb: float
+    has_git_lfs: bool
+    lfs_patterns: tuple[str, ...] = ()
+    measured_at: str = ""
+    from_cache: bool = False
+    worktree_mode_override: str = "auto"
+    recommended_mode: str = "full"
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "head_sha": self.head_sha,
+            "tracked_files": self.tracked_files,
+            "estimated_size_bytes": self.estimated_size_bytes,
+            "estimated_size_mb": self.estimated_size_mb,
+            "has_git_lfs": self.has_git_lfs,
+            "lfs_patterns": list(self.lfs_patterns),
+            "measured_at": self.measured_at,
+            "from_cache": self.from_cache,
+            "worktree_mode_override": self.worktree_mode_override,
+            "recommended_mode": self.recommended_mode,
+            "reasons": list(self.reasons),
+        }
+
+
+@dataclass(frozen=True)
+class DepSnapshotInfo:
+    """Metadata describing an immutable lockfile-hash dependency snapshot."""
+
+    kind: str
+    lock_hash: str
+    lockfiles: tuple[str, ...]
+    snapshot_dir: pathlib.Path
+    content_dir: pathlib.Path
+    meta_path: pathlib.Path
+    head_sha: str = ""
+    created_at: str = ""
+    reused: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "lock_hash": self.lock_hash,
+            "lockfiles": list(self.lockfiles),
+            "snapshot_dir": str(self.snapshot_dir),
+            "content_dir": str(self.content_dir),
+            "meta_path": str(self.meta_path),
+            "head_sha": self.head_sha,
+            "created_at": self.created_at,
+            "reused": self.reused,
+        }
 
 
 @dataclass(frozen=True)
@@ -553,6 +660,430 @@ class WorktreeInfo:
     branch: str
     node_modules_symlinked: bool = False
     reused_branch: bool = False
+    worktree_mode: str = "full"
+    sparse_paths: tuple[str, ...] = ()
+    venv_symlinked: bool = False
+    dep_isolation: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    dep_snapshots: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    cache_env: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    repo_metrics: RepoMetrics | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sparse_paths, tuple):
+            object.__setattr__(self, "sparse_paths", tuple(self.sparse_paths))
+        if not isinstance(self.dep_isolation, MappingProxyType):
+            object.__setattr__(self, "dep_isolation", MappingProxyType(dict(self.dep_isolation)))
+        if not isinstance(self.dep_snapshots, MappingProxyType):
+            object.__setattr__(self, "dep_snapshots", MappingProxyType(dict(self.dep_snapshots)))
+        if not isinstance(self.cache_env, MappingProxyType):
+            object.__setattr__(self, "cache_env", MappingProxyType(dict(self.cache_env)))
+
+
+def _resolve_state_dir(
+    repo_root: pathlib.Path,
+    state_dir: pathlib.Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> pathlib.Path:
+    """Resolve the persistent local harness state directory for `repo_root`."""
+    if state_dir is not None:
+        return pathlib.Path(state_dir).expanduser().resolve()
+    source_env = os.environ if env is None else env
+    env_state = source_env.get("HARNESS_STATE_DIR", "").strip()
+    if env_state:
+        return pathlib.Path(env_state).expanduser().resolve()
+    try:
+        from . import layout as _layout
+
+        resolved = _layout.ProjectResolver(env=source_env).resolve(repo_root)
+        if resolved is not None:
+            return resolved.state_dir
+        common = _layout.git_common_dir_for(repo_root)
+        if common is not None:
+            return (common / "harness").resolve()
+    except Exception:
+        pass
+    return (repo_root / ".harness" / "state").resolve()
+
+
+def _read_local_worktree_settings(repo_root: pathlib.Path) -> dict[str, Any]:
+    """Safely read worktree override settings from `.harness/local.json`."""
+    cfg_path = repo_root / LOCAL_CONFIG_REL
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    settings: dict[str, Any] = {}
+    wt_cfg = raw.get("worktree") if isinstance(raw.get("worktree"), dict) else {}
+
+    mode = raw.get("worktree_mode") or wt_cfg.get("mode")
+    if isinstance(mode, str) and mode.strip():
+        settings["worktree_mode"] = mode.strip().lower()
+
+    file_thr = raw.get("sparse_file_threshold")
+    if file_thr is None:
+        file_thr = wt_cfg.get("file_threshold")
+    if isinstance(file_thr, (int, float)) and not isinstance(file_thr, bool):
+        settings["file_threshold"] = int(file_thr)
+
+    size_thr = raw.get("sparse_size_mb_threshold")
+    if size_thr is None:
+        size_thr = wt_cfg.get("size_mb_threshold")
+    if isinstance(size_thr, (int, float)) and not isinstance(size_thr, bool):
+        settings["size_mb_threshold"] = float(size_thr)
+
+    return settings
+
+
+def _extract_lfs_patterns(text: str) -> list[str]:
+    patterns: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _LFS_FILTER_RE.search(line):
+            token = line.split()[0]
+            if token and token not in patterns:
+                patterns.append(token)
+    return patterns
+
+
+def _scan_head_metrics(repo_root: pathlib.Path, head_sha: str) -> tuple[int, int, tuple[str, ...]]:
+    """Measure tracked files, estimated byte size, and Git LFS patterns at `HEAD`."""
+    if not head_sha or not shutil.which("git"):
+        return 0, 0, ()
+
+    res = _run_git(
+        repo_root,
+        "-c",
+        "core.quotePath=false",
+        "ls-tree",
+        "-r",
+        "-l",
+        "-z",
+        "HEAD",
+        timeout=30.0,
+    )
+    tracked_files = 0
+    total_bytes = 0
+    gitattributes_paths: list[str] = []
+
+    if res.returncode == 0 and res.stdout:
+        for entry in res.stdout.split("\0"):
+            if not entry:
+                continue
+            if "\t" not in entry:
+                continue
+            meta, rel_path = entry.split("\t", 1)
+            tracked_files += 1
+            parts = meta.split()
+            if len(parts) >= 4 and parts[1] == "blob" and parts[3].isdigit():
+                total_bytes += int(parts[3])
+            norm = normalize_pattern(rel_path)
+            if norm == ".gitattributes" or norm.endswith("/.gitattributes"):
+                gitattributes_paths.append(norm)
+    else:
+        # Fallback to `git ls-tree -r --name-only HEAD` if `-l` fails.
+        fallback = _run_git(repo_root, "ls-tree", "-r", "--name-only", "HEAD", timeout=30.0)
+        if fallback.returncode == 0:
+            for line in fallback.stdout.splitlines():
+                norm = normalize_pattern(line)
+                if not norm:
+                    continue
+                tracked_files += 1
+                if norm == ".gitattributes" or norm.endswith("/.gitattributes"):
+                    gitattributes_paths.append(norm)
+                candidate = repo_root / norm
+                with contextlib.suppress(OSError):
+                    if candidate.is_file():
+                        total_bytes += candidate.stat().st_size
+
+    lfs_patterns: list[str] = []
+    for attr_rel in gitattributes_paths:
+        show_res = _run_git(repo_root, "show", f"HEAD:{attr_rel}", timeout=10.0)
+        if show_res.returncode == 0 and show_res.stdout:
+            for pat in _extract_lfs_patterns(show_res.stdout):
+                if pat not in lfs_patterns:
+                    lfs_patterns.append(pat)
+
+    # Also check root `.gitattributes` on disk in case it exists but is not yet committed.
+    root_attrs = repo_root / ".gitattributes"
+    if ".gitattributes" not in gitattributes_paths and root_attrs.is_file():
+        with contextlib.suppress(OSError):
+            for pat in _extract_lfs_patterns(root_attrs.read_text(encoding="utf-8", errors="replace")):
+                if pat not in lfs_patterns:
+                    lfs_patterns.append(pat)
+
+    return tracked_files, total_bytes, tuple(lfs_patterns)
+
+
+def _decide_worktree_mode(
+    *,
+    tracked_files: int,
+    estimated_size_mb: float,
+    has_git_lfs: bool,
+    file_threshold: int,
+    size_mb_threshold: float,
+    mode_override: str,
+) -> tuple[str, tuple[str, ...]]:
+    if mode_override == "full":
+        return "full", ("manual_override:full",)
+    if mode_override == "sparse":
+        return "sparse", ("manual_override:sparse",)
+
+    reasons: list[str] = []
+    if tracked_files >= file_threshold:
+        reasons.append(f"tracked_files({tracked_files})>=threshold({file_threshold})")
+    if estimated_size_mb >= size_mb_threshold:
+        reasons.append(f"estimated_size_mb({estimated_size_mb:.2f})>=threshold({size_mb_threshold})")
+    if has_git_lfs:
+        reasons.append("git_lfs_detected")
+
+    if reasons:
+        return "sparse", tuple(reasons)
+    return "full", ()
+
+
+def measure_repo_metrics(
+    repo_root: pathlib.Path | str,
+    *,
+    state_dir: pathlib.Path | str | None = None,
+    file_threshold: int = DEFAULT_SPARSE_FILE_THRESHOLD,
+    size_mb_threshold: float = DEFAULT_SPARSE_SIZE_MB_THRESHOLD,
+    worktree_mode: str | None = None,
+    force_refresh: bool = False,
+) -> RepoMetrics:
+    """
+    Dynamically measure repository scale and Git LFS presence, cached by `HEAD` SHA.
+
+    Raw metrics (`tracked_files`, `estimated_size_bytes`, `has_git_lfs`) are cached in
+    `<state_dir>/repo-metrics.json` keyed by `HEAD` SHA so repeated claims on the same
+    commit avoid rescanning, while any new `HEAD` commit triggers automatic re-measurement.
+    Respects manual `worktree_mode` (`"full"` | `"sparse"` | `"auto"`) passed explicitly
+    or configured in `.harness/local.json`.
+    """
+    root = pathlib.Path(repo_root).resolve()
+    resolved_state = _resolve_state_dir(root, state_dir)
+    local_settings = _read_local_worktree_settings(root)
+
+    mode_override = (
+        worktree_mode.strip().lower()
+        if isinstance(worktree_mode, str) and worktree_mode.strip()
+        else str(local_settings.get("worktree_mode", "auto")).strip().lower()
+    )
+    if mode_override not in WORKTREE_MODES:
+        raise ValueError(f"Unsupported worktree_mode: {mode_override!r} (expected one of {WORKTREE_MODES})")
+
+    head_sha, _ = _git_head_and_tree(root)
+    cache_path = resolved_state / REPO_METRICS_FILENAME
+
+    from_cache = False
+    tracked_files = 0
+    estimated_size_bytes = 0
+    lfs_patterns: tuple[str, ...] = ()
+    measured_at = ""
+
+    if head_sha and not force_refresh and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cached = None
+        if isinstance(cached, dict) and cached.get("head_sha") == head_sha:
+            tracked_files = int(cached.get("tracked_files", 0))
+            estimated_size_bytes = int(cached.get("estimated_size_bytes", 0))
+            raw_pats = cached.get("lfs_patterns") or ()
+            lfs_patterns = tuple(str(p) for p in raw_pats) if isinstance(raw_pats, list) else ()
+            measured_at = str(cached.get("measured_at", ""))
+            from_cache = True
+
+    if not from_cache:
+        tracked_files, estimated_size_bytes, lfs_patterns = _scan_head_metrics(root, head_sha)
+        measured_at = _utc_now_iso()
+        if head_sha:
+            payload = {
+                "schema_version": 1,
+                "head_sha": head_sha,
+                "tracked_files": tracked_files,
+                "estimated_size_bytes": estimated_size_bytes,
+                "estimated_size_mb": round(estimated_size_bytes / (1024.0 * 1024.0), 4),
+                "has_git_lfs": bool(lfs_patterns),
+                "lfs_patterns": list(lfs_patterns),
+                "measured_at": measured_at,
+            }
+            with contextlib.suppress(OSError):
+                atomic_write_json(cache_path, payload)
+
+    estimated_size_mb = round(estimated_size_bytes / (1024.0 * 1024.0), 4)
+    has_git_lfs = bool(lfs_patterns)
+    recommended_mode, reasons = _decide_worktree_mode(
+        tracked_files=tracked_files,
+        estimated_size_mb=estimated_size_mb,
+        has_git_lfs=has_git_lfs,
+        file_threshold=file_threshold,
+        size_mb_threshold=size_mb_threshold,
+        mode_override=mode_override,
+    )
+    return RepoMetrics(
+        head_sha=head_sha,
+        tracked_files=tracked_files,
+        estimated_size_bytes=estimated_size_bytes,
+        estimated_size_mb=estimated_size_mb,
+        has_git_lfs=has_git_lfs,
+        lfs_patterns=lfs_patterns,
+        measured_at=measured_at,
+        from_cache=from_cache,
+        worktree_mode_override=mode_override,
+        recommended_mode=recommended_mode,
+        reasons=reasons,
+    )
+
+
+def _git_object_type(repo_root: pathlib.Path, ref: str, rel_path: str) -> str | None:
+    res = _run_git(repo_root, "cat-file", "-t", f"{ref}:{rel_path}", timeout=5.0)
+    if res.returncode == 0:
+        return res.stdout.strip()
+    return None
+
+
+def _cone_dir_for_pattern(repo_root: pathlib.Path, pattern: str, *, ref: str = "HEAD") -> str:
+    """Resolve a single owned/readonly path or glob pattern to its sparse-checkout cone directory."""
+    norm = normalize_pattern(pattern)
+    if not norm or norm in (".", "/", "**"):
+        return ""
+    if is_glob(norm):
+        return glob_base_prefix(norm)
+
+    # Literal path: determine whether it refers to a directory (tree) or a file (blob).
+    candidate = repo_root / norm
+    if candidate.is_dir():
+        return norm
+    if candidate.is_file():
+        return norm.rsplit("/", 1)[0] if "/" in norm else ""
+
+    obj_type = _git_object_type(repo_root, ref, norm)
+    if obj_type == "tree":
+        return norm
+    if obj_type == "blob":
+        return norm.rsplit("/", 1)[0] if "/" in norm else ""
+
+    # New path not yet in HEAD or on disk: files inside subdirs map to parent dir.
+    if "/" not in norm:
+        return ""
+    parent, leaf = norm.rsplit("/", 1)
+    if "." in leaf:
+        return parent
+    return norm
+
+
+def _dedupe_cone_dirs(dirs: Iterable[str]) -> tuple[str, ...]:
+    """Deduplicate and remove nested cone directories already covered by an ancestor."""
+    cleaned = sorted({normalize_pattern(d) for d in dirs if normalize_pattern(d) and normalize_pattern(d) != "."})
+    result: list[str] = []
+    for d in cleaned:
+        if any(d == existing or d.startswith(existing + "/") for existing in result):
+            continue
+        result.append(d)
+    return tuple(result)
+
+
+def compute_sparse_cone_dirs(
+    repo_root: pathlib.Path | str,
+    owned_paths: Iterable[str],
+    readonly_paths: Iterable[str] = (),
+    *,
+    ref: str = "HEAD",
+) -> tuple[str, ...]:
+    """Compute minimal sparse-checkout `--cone` directories covering owned + readonly paths."""
+    root = pathlib.Path(repo_root).resolve()
+    dirs: list[str] = []
+    for pat in (*owned_paths, *readonly_paths):
+        cone_dir = _cone_dir_for_pattern(root, pat, ref=ref)
+        if cone_dir:
+            dirs.append(cone_dir)
+    return _dedupe_cone_dirs(dirs)
+
+
+def _is_sparse_worktree(worktree_path: pathlib.Path) -> bool:
+    res = _run_git(worktree_path, "config", "--bool", "core.sparseCheckout", timeout=5.0)
+    return res.returncode == 0 and res.stdout.strip().lower() == "true"
+
+
+def _list_sparse_paths(worktree_path: pathlib.Path) -> tuple[str, ...]:
+    res = _run_git(worktree_path, "sparse-checkout", "list", timeout=10.0)
+    if res.returncode != 0:
+        return ()
+    return tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
+
+
+def expand_worktree_readonly(
+    worktree_path: pathlib.Path | str,
+    rel_path: str,
+) -> dict[str, Any]:
+    """
+    Materialize an extra directory read-only inside a sparse worktree via `git sparse-checkout add`.
+
+    Does NOT alter `owned_paths` enforcement; verification and commit guards continue rejecting
+    any edits outside `owned_paths`.
+    """
+    wt = pathlib.Path(worktree_path).resolve()
+    if not wt.is_dir():
+        raise WorktreeError(f"Worktree directory does not exist: {wt}")
+    if not shutil.which("git"):
+        raise WorktreeError("git is unavailable")
+    chk = _run_git(wt, "rev-parse", "--is-inside-work-tree", timeout=5.0)
+    if chk.returncode != 0 or chk.stdout.strip() != "true":
+        raise WorktreeError(f"Not a valid git worktree: {wt}")
+
+    raw = (rel_path or "").strip()
+    if not raw:
+        raise WorktreeError("Path to include in worktree cannot be empty")
+    if pathlib.Path(raw).is_absolute():
+        raise WorktreeError(f"Worktree include path must be relative: {rel_path!r}")
+    norm = normalize_pattern(raw)
+    if not norm or norm == "." or ".." in norm.split("/"):
+        raise WorktreeError(f"Invalid relative worktree include path: {rel_path!r}")
+
+    target_dir = _cone_dir_for_pattern(wt, norm, ref="HEAD")
+    if not _is_sparse_worktree(wt):
+        return {
+            "worktree_path": str(wt),
+            "requested_path": norm,
+            "added_path": target_dir,
+            "sparse_enabled": False,
+            "already_full": True,
+            "sparse_paths": [],
+        }
+
+    with _GIT_WORKTREE_LOCK:
+        if target_dir:
+            res = _run_git(
+                wt,
+                "sparse-checkout",
+                "add",
+                "--",
+                target_dir,
+                timeout=30.0,
+                env=_GIT_LFS_SKIP_ENV,
+            )
+            if res.returncode != 0:
+                raise WorktreeError(
+                    f"git sparse-checkout add failed for {target_dir!r}: "
+                    f"{res.stderr.strip() or res.stdout.strip()}"
+                )
+        sparse_paths = list(_list_sparse_paths(wt))
+
+    return {
+        "worktree_path": str(wt),
+        "requested_path": norm,
+        "added_path": target_dir,
+        "sparse_enabled": True,
+        "already_full": False,
+        "sparse_paths": sparse_paths,
+    }
 
 
 def should_symlink_node_modules(owned_paths: Iterable[str]) -> bool:
@@ -566,6 +1097,459 @@ def should_symlink_node_modules(owned_paths: Iterable[str]) -> bool:
     if not owned:
         return True
     return not bool(owned_sets_overlap(owned, LOCKFILE_OWNERSHIP_SENTINELS))
+
+
+def should_symlink_venv(owned_paths: Iterable[str]) -> bool:
+    """Return True iff Python `.venv` can be safely shared read-only into the worktree."""
+    owned = list(owned_paths)
+    if not owned:
+        return True
+    return not bool(owned_sets_overlap(owned, VENV_OWNERSHIP_SENTINELS))
+
+
+def shared_cache_env(
+    repo_root: pathlib.Path | str,
+    *,
+    state_dir: pathlib.Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """
+    Return shared package-manager cache environment variables under `<state_dir>/caches/`.
+
+    Provides defaults for `NPM_CONFIG_CACHE`, `UV_CACHE_DIR`, `CARGO_TARGET_DIR`,
+    and `GOMODCACHE` while preserving any values already explicitly set in `env`.
+    """
+    root = pathlib.Path(repo_root).resolve()
+    resolved_state = _resolve_state_dir(root, state_dir, env=env)
+    caches_root = resolved_state / "caches"
+    defaults = {
+        "NPM_CONFIG_CACHE": str(caches_root / "npm"),
+        "UV_CACHE_DIR": str(caches_root / "uv"),
+        "CARGO_TARGET_DIR": str(caches_root / "cargo-target"),
+        "GOMODCACHE": str(caches_root / "gomod"),
+    }
+    source_env = os.environ if env is None else env
+    resolved: dict[str, str] = {}
+    for key, default_val in defaults.items():
+        existing = source_env.get(key, "").strip()
+        resolved[key] = existing if existing else default_val
+    return resolved
+
+
+def _read_git_head_bytes(repo_root: pathlib.Path, rel_path: str) -> bytes | None:
+    if not shutil.which("git"):
+        return None
+    res = subprocess.run(
+        ["git", "show", f"HEAD:{rel_path}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        timeout=10.0,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def compute_lockfile_hash(
+    repo_root: pathlib.Path | str,
+    kind: str = "node_modules",
+    *,
+    from_head: bool = False,
+) -> tuple[tuple[str, ...], str] | None:
+    """
+    Compute a deterministic lockfile/manifest hash for dependency kind (`node_modules` or `.venv`).
+
+    Returns `(matched_files, short_sha256)` or `None` when no relevant lockfile/manifest exists.
+    """
+    if kind not in DEP_SNAPSHOT_SPECS:
+        raise ValueError(f"Unsupported dependency kind: {kind!r} (expected one of {sorted(DEP_SNAPSHOT_SPECS)})")
+    root = pathlib.Path(repo_root).resolve()
+    spec = DEP_SNAPSHOT_SPECS[kind]
+    candidates: tuple[str, ...] = (*spec["lockfiles"], *spec["manifests"])
+
+    found: list[tuple[str, bytes]] = []
+    for rel in candidates:
+        raw_bytes: bytes | None = None
+        if from_head:
+            raw_bytes = _read_git_head_bytes(root, rel)
+        else:
+            p = root / rel
+            if p.is_file():
+                with contextlib.suppress(OSError):
+                    raw_bytes = p.read_bytes()
+        if raw_bytes is not None:
+            found.append((rel, raw_bytes))
+
+    if not found:
+        return None
+
+    hasher = hashlib.sha256()
+    matched: list[str] = []
+    for rel, raw_bytes in found:
+        matched.append(rel)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        hasher.update(f"{rel}:{digest}\n".encode("utf-8"))
+    return tuple(matched), hasher.hexdigest()[:16]
+
+
+def clone_dep_dir(
+    source_dir: pathlib.Path | str,
+    target_dir: pathlib.Path | str,
+) -> str:
+    """
+    Clone a dependency directory using Copy-on-Write `reflink` when supported,
+    falling back gracefully to an isolated copy without ever mutating `source_dir`.
+
+    Returns `"cow_reflink"` when `cp --reflink=auto` (Linux) or `cp -cR` (macOS) succeeds,
+    or `"isolated_copy"` when falling back to `shutil.copytree`.
+    """
+    src = pathlib.Path(source_dir).resolve()
+    dst = pathlib.Path(target_dir)
+    if not src.is_dir():
+        raise WorktreeError(f"Dependency source directory does not exist: {src}")
+    if dst.exists() or dst.is_symlink():
+        raise WorktreeError(f"Dependency target already exists: {dst}")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cp_bin = shutil.which("cp")
+    if cp_bin:
+        if sys.platform.startswith("linux"):
+            res = subprocess.run(
+                [cp_bin, "-a", "--reflink=auto", "--", str(src), str(dst)],
+                capture_output=True,
+                text=True,
+                timeout=300.0,
+            )
+            if res.returncode == 0:
+                return "cow_reflink"
+            if dst.exists():
+                shutil.rmtree(dst, ignore_errors=True)
+        elif sys.platform == "darwin":
+            res = subprocess.run(
+                [cp_bin, "-cR", str(src), str(dst)],
+                capture_output=True,
+                text=True,
+                timeout=300.0,
+            )
+            if res.returncode == 0:
+                return "cow_reflink"
+            if dst.exists():
+                shutil.rmtree(dst, ignore_errors=True)
+
+    shutil.copytree(src, dst, symlinks=True)
+    return "isolated_copy"
+
+
+def _snapshot_paths(deps_dir: pathlib.Path, kind: str, lock_hash: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    snap_dir = deps_dir / f"{kind}-{lock_hash}"
+    return snap_dir, snap_dir / "content", snap_dir / "meta.json"
+
+
+def _find_existing_dep_snapshot(
+    repo_root: pathlib.Path,
+    kind: str,
+    *,
+    state_dir: pathlib.Path | str | None = None,
+) -> DepSnapshotInfo | None:
+    lock_info = compute_lockfile_hash(repo_root, kind, from_head=False)
+    if lock_info is None:
+        return None
+    matched, lock_hash = lock_info
+    resolved_state = _resolve_state_dir(repo_root, state_dir)
+    deps_dir = resolved_state / DEPS_SNAPSHOTS_DIRNAME
+    snap_dir, content_dir, meta_path = _snapshot_paths(deps_dir, kind, lock_hash)
+    if not content_dir.is_dir():
+        return None
+
+    head_sha = ""
+    created_at = ""
+    if meta_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                head_sha = str(meta.get("head_sha", ""))
+                created_at = str(meta.get("created_at", ""))
+    return DepSnapshotInfo(
+        kind=kind,
+        lock_hash=lock_hash,
+        lockfiles=matched,
+        snapshot_dir=snap_dir,
+        content_dir=content_dir,
+        meta_path=meta_path,
+        head_sha=head_sha,
+        created_at=created_at,
+        reused=True,
+    )
+
+
+def create_dep_snapshot(
+    repo_root: pathlib.Path | str,
+    kind: str = "node_modules",
+    *,
+    state_dir: pathlib.Path | str | None = None,
+    source_dir: pathlib.Path | str | None = None,
+    force: bool = False,
+) -> DepSnapshotInfo | None:
+    """
+    Create (or reuse) an immutable lockfile-hash dependency snapshot under
+    `<state_dir>/deps/<kind>-<hash>/` with a `meta.json` record.
+
+    Returns `None` if no matching lockfile/manifest or source dependency directory exists.
+    """
+    root = pathlib.Path(repo_root).resolve()
+    lock_info = compute_lockfile_hash(root, kind, from_head=False)
+    if lock_info is None:
+        return None
+    matched, lock_hash = lock_info
+
+    src = pathlib.Path(source_dir).resolve() if source_dir is not None else (root / kind)
+    if not src.is_dir():
+        return None
+
+    resolved_state = _resolve_state_dir(root, state_dir)
+    deps_dir = resolved_state / DEPS_SNAPSHOTS_DIRNAME
+    snap_dir, content_dir, meta_path = _snapshot_paths(deps_dir, kind, lock_hash)
+
+    with _DEP_SNAPSHOT_LOCK:
+        if content_dir.is_dir() and meta_path.is_file() and not force:
+            existing = _find_existing_dep_snapshot(root, kind, state_dir=resolved_state)
+            if existing is not None:
+                return existing
+
+        deps_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir = pathlib.Path(
+            tempfile.mkdtemp(prefix=f".{kind}-{lock_hash}.", suffix=".tmp", dir=str(deps_dir))
+        )
+        try:
+            stage_content = stage_dir / "content"
+            clone_mode = clone_dep_dir(src, stage_content)
+            head_sha, _ = _git_head_and_tree(root)
+            created_at = _utc_now_iso()
+            meta = {
+                "schema_version": 1,
+                "kind": kind,
+                "lock_hash": lock_hash,
+                "lockfiles": list(matched),
+                "head_sha": head_sha,
+                "created_at": created_at,
+                "source_path": str(src),
+                "content_dir": "content",
+                "clone_mode": clone_mode,
+                "immutable": True,
+            }
+            atomic_write_json(stage_dir / "meta.json", meta)
+            if snap_dir.exists():
+                shutil.rmtree(snap_dir)
+            os.replace(stage_dir, snap_dir)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+    return DepSnapshotInfo(
+        kind=kind,
+        lock_hash=lock_hash,
+        lockfiles=matched,
+        snapshot_dir=snap_dir,
+        content_dir=content_dir,
+        meta_path=meta_path,
+        head_sha=head_sha,
+        created_at=created_at,
+        reused=False,
+    )
+
+
+def _provision_dep_kind(
+    repo_root: pathlib.Path,
+    worktree_path: pathlib.Path,
+    owned_paths: Iterable[str],
+    kind: str,
+    *,
+    state_dir: pathlib.Path,
+    snapshot_deps: bool = False,
+) -> tuple[bool, str, str]:
+    """
+    Provision a single dependency directory (`node_modules` or `.venv`) for a worktree.
+
+    Returns `(symlinked, isolation_mode, snapshot_dir_str)`.
+    Preserves 100% legacy root-symlink behavior when no snapshot exists and `snapshot_deps=False`.
+    """
+    is_unowned = (
+        should_symlink_node_modules(owned_paths)
+        if kind == "node_modules"
+        else should_symlink_venv(owned_paths)
+    )
+    root_dep = repo_root / kind
+    target = worktree_path / kind
+
+    snap = _find_existing_dep_snapshot(repo_root, kind, state_dir=state_dir)
+    if snap is None and snapshot_deps and root_dep.is_dir():
+        snap = create_dep_snapshot(repo_root, kind, state_dir=state_dir)
+
+    if is_unowned:
+        if snap is not None:
+            if target.is_symlink():
+                with contextlib.suppress(OSError):
+                    if target.resolve() == snap.content_dir.resolve():
+                        return True, "snapshot_symlink", str(snap.snapshot_dir)
+                return False, "existing_symlink", str(snap.snapshot_dir)
+            if target.exists():
+                return False, "existing_dir", str(snap.snapshot_dir)
+            os.symlink(str(snap.content_dir), str(target), target_is_directory=True)
+            return True, "snapshot_symlink", str(snap.snapshot_dir)
+
+        # Backwards-compatible fallback to root symlink when no snapshot exists yet.
+        if kind == "node_modules":
+            linked = link_shared_node_modules(repo_root, worktree_path, owned_paths)
+        else:
+            linked = _link_shared_venv(repo_root, worktree_path, owned_paths)
+        if linked:
+            return True, "root_symlink", ""
+        return False, "none", ""
+
+    # Task owns manifests/lockfiles: NEVER symlink shared dependencies!
+    if target.is_symlink():
+        with contextlib.suppress(OSError):
+            target.unlink()
+    if target.exists():
+        return False, "isolated_existing", str(snap.snapshot_dir) if snap else ""
+
+    if snap is not None:
+        clone_mode = clone_dep_dir(snap.content_dir, target)
+        return False, clone_mode, str(snap.snapshot_dir)
+    return False, "isolated_empty", ""
+
+
+def _dir_size_bytes(path: pathlib.Path) -> int:
+    total = 0
+    for root_str, _dirs, files in os.walk(path):
+        for fname in files:
+            fpath = pathlib.Path(root_str) / fname
+            with contextlib.suppress(OSError):
+                if not fpath.is_symlink():
+                    total += fpath.stat().st_size
+    return total
+
+
+def _list_active_worktrees(repo_root: pathlib.Path) -> list[pathlib.Path]:
+    """Return all existing git worktree checkout paths for `repo_root`."""
+    paths: list[pathlib.Path] = []
+    if shutil.which("git"):
+        res = _run_git(repo_root, "worktree", "list", "--porcelain", timeout=15.0)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.startswith("worktree "):
+                    wt_path = pathlib.Path(line[len("worktree "):].strip()).resolve()
+                    if wt_path.is_dir() and wt_path not in paths:
+                        paths.append(wt_path)
+    return paths
+
+
+def gc_dep_snapshots(
+    repo_root: pathlib.Path | str,
+    *,
+    state_dir: pathlib.Path | str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Garbage-collect unused lockfile-hash dependency snapshots under `<state_dir>/deps/`.
+
+    Retains any snapshot that is:
+      1. Referenced by an active git worktree (`node_modules` or `.venv` symlink), OR
+      2. Matches the current `HEAD` lockfile hash (falling back to working tree if HEAD has none).
+    """
+    root = pathlib.Path(repo_root).resolve()
+    resolved_state = _resolve_state_dir(root, state_dir)
+    deps_dir = resolved_state / DEPS_SNAPSHOTS_DIRNAME
+
+    if not deps_dir.is_dir():
+        return {
+            "deps_dir": str(deps_dir),
+            "dry_run": bool(dry_run),
+            "kept": [],
+            "removed": [],
+            "kept_count": 0,
+            "removed_count": 0,
+            "freed_bytes": 0,
+        }
+
+    # 1. Identify current HEAD lockfile snapshot names.
+    head_snapshot_names: set[str] = set()
+    for kind in DEP_SNAPSHOT_SPECS:
+        head_lock = compute_lockfile_hash(root, kind, from_head=True)
+        if head_lock is None:
+            head_lock = compute_lockfile_hash(root, kind, from_head=False)
+        if head_lock is not None:
+            head_snapshot_names.add(f"{kind}-{head_lock[1]}")
+
+    # 2. Identify snapshots referenced by any active worktree symlink.
+    active_refs: dict[str, list[str]] = {}
+    resolved_deps_dir = deps_dir.resolve()
+    for wt in _list_active_worktrees(root):
+        for kind in DEP_SNAPSHOT_SPECS:
+            link = wt / kind
+            if not link.is_symlink():
+                continue
+            try:
+                target = link.resolve()
+            except OSError:
+                continue
+            try:
+                rel_to_deps = target.relative_to(resolved_deps_dir)
+            except ValueError:
+                continue
+            if rel_to_deps.parts:
+                snap_name = rel_to_deps.parts[0]
+                active_refs.setdefault(snap_name, []).append(str(wt))
+
+    kept: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    freed_bytes = 0
+
+    with _DEP_SNAPSHOT_LOCK:
+        for entry in sorted(deps_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            if entry.name.startswith(".") and entry.name.endswith(".tmp"):
+                continue
+
+            reasons: list[str] = []
+            ref_wts = active_refs.get(entry.name, [])
+            if ref_wts:
+                reasons.append("active_worktree")
+            if entry.name in head_snapshot_names:
+                reasons.append("current_head")
+
+            if reasons:
+                kept.append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "reasons": reasons,
+                        "worktrees": ref_wts,
+                    }
+                )
+            else:
+                size_bytes = _dir_size_bytes(entry)
+                freed_bytes += size_bytes
+                removed.append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "size_bytes": size_bytes,
+                    }
+                )
+                if not dry_run:
+                    shutil.rmtree(entry)
+
+    return {
+        "deps_dir": str(deps_dir),
+        "dry_run": bool(dry_run),
+        "kept": kept,
+        "removed": removed,
+        "kept_count": len(kept),
+        "removed_count": len(removed),
+        "freed_bytes": freed_bytes,
+    }
 
 
 def link_shared_node_modules(
@@ -620,21 +1604,60 @@ def provision_worktree(
     base_ref: str = "HEAD",
     worktrees_dir: str = DEFAULT_WORKTREES_DIR,
     preserve_branch: bool = True,
+    state_dir: pathlib.Path | str | None = None,
+    worktree_mode: str | None = None,
+    file_threshold: int | None = None,
+    size_mb_threshold: float | None = None,
+    snapshot_deps: bool = False,
 ) -> WorktreeInfo:
     """
-    Provision an isolated git worktree for `task` with automatic `node_modules` symlinking.
+    Provision an isolated git worktree for `task` using the single adaptive isolation engine.
 
-    When `preserve_branch=True` (Harness v2 default), an existing `task/<id>` branch
-    is checked out non-destructively so escalated retries keep prior WIP commits.
+    - Dynamically measures repository metrics (cached by `HEAD` SHA in `<state_dir>/repo-metrics.json`).
+    - Automatically activates `sparse-worktree` (`--no-checkout` + `GIT_LFS_SKIP_SMUDGE=1` +
+      `sparse-checkout init --cone` + `set`) when repository scale or Git LFS exceeds thresholds,
+      while preserving 100% full-checkout behavior on lightweight repositories.
+    - Provisions dependency isolation (`node_modules` and `.venv`) using lockfile-hash snapshots
+      and CoW `reflink` (`cp --reflink=auto`) when snapshots are enabled/present, falling back
+      cleanly to root symlinking for full backwards compatibility.
+    - When `preserve_branch=True` (Harness v2 default), an existing `task/<id>` branch
+      is checked out non-destructively so escalated retries keep prior WIP commits.
     """
     root = pathlib.Path(repo_root).resolve()
     if not git_available_with_head(root):
         raise WorktreeError(f"Git repository with valid HEAD is unavailable at {root}")
 
+    resolved_state = _resolve_state_dir(root, state_dir)
+    local_settings = _read_local_worktree_settings(root)
+    eff_file_threshold = (
+        file_threshold
+        if file_threshold is not None
+        else int(local_settings.get("file_threshold", DEFAULT_SPARSE_FILE_THRESHOLD))
+    )
+    eff_size_threshold = (
+        size_mb_threshold
+        if size_mb_threshold is not None
+        else float(local_settings.get("size_mb_threshold", DEFAULT_SPARSE_SIZE_MB_THRESHOLD))
+    )
+    metrics = measure_repo_metrics(
+        root,
+        state_dir=resolved_state,
+        file_threshold=eff_file_threshold,
+        size_mb_threshold=eff_size_threshold,
+        worktree_mode=worktree_mode,
+    )
+
+    owns_entire_repo = any(normalize_pattern(p) == "**" for p in task.owned_paths)
+    use_sparse = metrics.recommended_mode == "sparse" and (
+        not owns_entire_repo or metrics.worktree_mode_override == "sparse"
+    )
+
     wt_parent = root / worktrees_dir
     wt_dir = wt_parent / task.id
     branch = task_branch_name(task.id)
     reused_branch = False
+    sparse_paths: tuple[str, ...] = ()
+    effective_mode = "sparse" if use_sparse else "full"
 
     with _GIT_WORKTREE_LOCK:
         wt_parent.mkdir(parents=True, exist_ok=True)
@@ -645,6 +1668,11 @@ def provision_worktree(
             chk = _run_git(wt_dir, "rev-parse", "--abbrev-ref", "HEAD", timeout=5.0)
             if chk.returncode == 0 and chk.stdout.strip() == branch:
                 reused_branch = True
+                if _is_sparse_worktree(wt_dir):
+                    effective_mode = "sparse"
+                    sparse_paths = _list_sparse_paths(wt_dir)
+                else:
+                    effective_mode = "full"
             else:
                 _remove_symlink_node_modules(wt_dir)
                 _run_git(root, "worktree", "remove", "--force", str(wt_dir), timeout=30.0)
@@ -653,20 +1681,134 @@ def provision_worktree(
 
         if not wt_dir.exists():
             _run_git(root, "worktree", "prune", timeout=15.0)
-            if branch_exists and preserve_branch:
-                res = _run_git(root, "worktree", "add", str(wt_dir), branch, timeout=30.0)
-                reused_branch = True
-            else:
-                if branch_exists and not preserve_branch:
-                    _run_git(root, "branch", "-D", branch, timeout=15.0)
-                res = _run_git(root, "worktree", "add", "-b", branch, str(wt_dir), base_ref, timeout=30.0)
-            if res.returncode != 0:
-                raise WorktreeError(
-                    f"git worktree add failed for {task.id}: {res.stderr.strip() or res.stdout.strip()}"
+            if use_sparse:
+                target_ref = branch if (branch_exists and preserve_branch) else base_ref
+                cone_dirs = compute_sparse_cone_dirs(
+                    root,
+                    task.owned_paths,
+                    task.readonly_paths,
+                    ref=target_ref,
                 )
+                if branch_exists and preserve_branch:
+                    res = _run_git(
+                        root,
+                        "worktree",
+                        "add",
+                        "--no-checkout",
+                        str(wt_dir),
+                        branch,
+                        timeout=30.0,
+                        env=_GIT_LFS_SKIP_ENV,
+                    )
+                    reused_branch = True
+                else:
+                    if branch_exists and not preserve_branch:
+                        _run_git(root, "branch", "-D", branch, timeout=15.0)
+                    res = _run_git(
+                        root,
+                        "worktree",
+                        "add",
+                        "--no-checkout",
+                        "-b",
+                        branch,
+                        str(wt_dir),
+                        base_ref,
+                        timeout=30.0,
+                        env=_GIT_LFS_SKIP_ENV,
+                    )
+                if res.returncode != 0:
+                    raise WorktreeError(
+                        f"git worktree add (--no-checkout) failed for {task.id}: "
+                        f"{res.stderr.strip() or res.stdout.strip()}"
+                    )
+                try:
+                    init_res = _run_git(
+                        wt_dir,
+                        "sparse-checkout",
+                        "init",
+                        "--cone",
+                        timeout=30.0,
+                        env=_GIT_LFS_SKIP_ENV,
+                    )
+                    if init_res.returncode != 0:
+                        raise WorktreeError(
+                            f"git sparse-checkout init failed for {task.id}: "
+                            f"{init_res.stderr.strip() or init_res.stdout.strip()}"
+                        )
+                    set_args = (
+                        ("sparse-checkout", "set", "--", *cone_dirs)
+                        if cone_dirs
+                        else ("sparse-checkout", "set")
+                    )
+                    set_res = _run_git(
+                        wt_dir,
+                        *set_args,
+                        timeout=30.0,
+                        env=_GIT_LFS_SKIP_ENV,
+                    )
+                    if set_res.returncode != 0:
+                        raise WorktreeError(
+                            f"git sparse-checkout set failed for {task.id}: "
+                            f"{set_res.stderr.strip() or set_res.stdout.strip()}"
+                        )
+                    co_res = _run_git(
+                        wt_dir,
+                        "checkout",
+                        "-q",
+                        "HEAD",
+                        timeout=30.0,
+                        env=_GIT_LFS_SKIP_ENV,
+                    )
+                    if co_res.returncode != 0:
+                        raise WorktreeError(
+                            f"git checkout failed in sparse worktree for {task.id}: "
+                            f"{co_res.stderr.strip() or co_res.stdout.strip()}"
+                        )
+                except Exception:
+                    _run_git(root, "worktree", "remove", "--force", str(wt_dir), timeout=30.0)
+                    if wt_dir.exists():
+                        shutil.rmtree(wt_dir, ignore_errors=True)
+                    raise
+                sparse_paths = _list_sparse_paths(wt_dir)
+                effective_mode = "sparse"
+            else:
+                if branch_exists and preserve_branch:
+                    res = _run_git(root, "worktree", "add", str(wt_dir), branch, timeout=30.0)
+                    reused_branch = True
+                else:
+                    if branch_exists and not preserve_branch:
+                        _run_git(root, "branch", "-D", branch, timeout=15.0)
+                    res = _run_git(root, "worktree", "add", "-b", branch, str(wt_dir), base_ref, timeout=30.0)
+                if res.returncode != 0:
+                    raise WorktreeError(
+                        f"git worktree add failed for {task.id}: {res.stderr.strip() or res.stdout.strip()}"
+                    )
+                effective_mode = "full"
 
-    symlinked = link_shared_node_modules(root, wt_dir, task.owned_paths)
-    _link_shared_venv(root, wt_dir, task.owned_paths)
+    nm_linked, nm_mode, nm_snap = _provision_dep_kind(
+        root,
+        wt_dir,
+        task.owned_paths,
+        "node_modules",
+        state_dir=resolved_state,
+        snapshot_deps=snapshot_deps,
+    )
+    venv_linked, venv_mode, venv_snap = _provision_dep_kind(
+        root,
+        wt_dir,
+        task.owned_paths,
+        ".venv",
+        state_dir=resolved_state,
+        snapshot_deps=snapshot_deps,
+    )
+    dep_isolation: dict[str, str] = {"node_modules": nm_mode, ".venv": venv_mode}
+    dep_snapshots: dict[str, str] = {}
+    if nm_snap:
+        dep_snapshots["node_modules"] = nm_snap
+    if venv_snap:
+        dep_snapshots[".venv"] = venv_snap
+    caches = shared_cache_env(root, state_dir=resolved_state)
+
     try:
         rel_path = str(wt_dir.relative_to(root))
     except ValueError:
@@ -677,8 +1819,15 @@ def provision_worktree(
         worktree_path=wt_dir,
         relative_path=rel_path,
         branch=branch,
-        node_modules_symlinked=symlinked,
+        node_modules_symlinked=nm_linked,
         reused_branch=reused_branch,
+        worktree_mode=effective_mode,
+        sparse_paths=sparse_paths,
+        venv_symlinked=venv_linked,
+        dep_isolation=dep_isolation,
+        dep_snapshots=dep_snapshots,
+        cache_env=caches,
+        repo_metrics=metrics,
     )
 
 
@@ -1389,6 +2538,9 @@ def run_task(
     already_claimed: bool = False,
     preserve_work_on_fail: bool = True,
     cleanup_worktree_on_fail: bool = False,
+    state_dir: pathlib.Path | str | None = None,
+    worktree_mode: str | None = None,
+    snapshot_deps: bool = False,
 ) -> TaskRunResult:
     """
     Execute a single task headlessly via an external CLI agent with auto-heartbeats.
@@ -1485,7 +2637,7 @@ def run_task(
             stderr=stderr,
         )
 
-    # 2. Provision isolated git worktree (with fast node_modules symlink)
+    # 2. Provision isolated git worktree (adaptive full/sparse + dep isolation)
     try:
         if use_worktree and git_available_with_head(root):
             wt_info = provision_worktree(
@@ -1493,6 +2645,9 @@ def run_task(
                 task,
                 worktrees_dir=worktrees_dir,
                 preserve_branch=True,
+                state_dir=state_dir,
+                worktree_mode=worktree_mode,
+                snapshot_deps=snapshot_deps,
             )
             exec_cwd = wt_info.worktree_path
     except Exception as exc:
@@ -1538,6 +2693,8 @@ def run_task(
 
             proc_env = dict(base_env)
             proc_env.update(profile.env)
+            for cache_key, cache_val in shared_cache_env(root, state_dir=state_dir, env=proc_env).items():
+                proc_env.setdefault(cache_key, cache_val)
             proc_env.update(
                 {
                     "HARNESS_TASK_ID": task.id,
@@ -1622,7 +2779,10 @@ def run_task(
         if verify_fn is not None:
             receipt = verify_fn(task, exec_cwd, resolved_agent, attempt)
         else:
-            receipt = run_default_verify(task, exec_cwd, resolved_agent, attempt, env=base_env)
+            verify_env = dict(base_env)
+            for cache_key, cache_val in shared_cache_env(root, state_dir=state_dir, env=verify_env).items():
+                verify_env.setdefault(cache_key, cache_val)
+            receipt = run_default_verify(task, exec_cwd, resolved_agent, attempt, env=verify_env)
     except Exception as exc:
         return _fail_and_escalate(f"Verification error: {exc}", "VERIFY_EXCEPTION", rc=1)
 
@@ -1820,29 +2980,46 @@ def run_wave(
 
 __all__ = [
     "AutoHeartbeat",
+    "DEFAULT_SPARSE_FILE_THRESHOLD",
+    "DEFAULT_SPARSE_SIZE_MB_THRESHOLD",
     "DEFAULT_WORKTREES_DIR",
+    "DEPS_SNAPSHOTS_DIRNAME",
+    "DEP_SNAPSHOT_SPECS",
+    "DepSnapshotInfo",
     "ENV_RUNNER_CMD",
     "ENV_RUNNER_PROFILE",
     "ENV_RUNTIME",
     "ExecResult",
     "LOCKFILE_OWNERSHIP_SENTINELS",
+    "REPO_METRICS_FILENAME",
     "RUNTIME_ENV_DETECTORS",
+    "RepoMetrics",
     "RunnerConfigError",
     "RunnerProfile",
+    "SHARED_CACHE_ENV_VARS",
     "TaskConflict",
     "TaskRunResult",
+    "VENV_OWNERSHIP_SENTINELS",
+    "WORKTREE_MODES",
     "WaveRunResult",
     "WorktreeError",
     "WorktreeInfo",
     "assert_claim_conflict_free",
     "check_claim_conflicts",
     "cleanup_worktree",
+    "clone_dep_dir",
     "committed_boundary_violations",
+    "compute_lockfile_hash",
+    "compute_sparse_cone_dirs",
+    "create_dep_snapshot",
     "detect_runtime",
     "exec_with_heartbeat",
     "expand_runner_command",
+    "expand_worktree_readonly",
+    "gc_dep_snapshots",
     "git_available_with_head",
     "link_shared_node_modules",
+    "measure_repo_metrics",
     "normalize_runtime",
     "provision_worktree",
     "render_dispatch_prompt",
@@ -1853,7 +3030,9 @@ __all__ = [
     "run_task",
     "run_wave",
     "select_conflict_free_wave",
+    "shared_cache_env",
     "should_symlink_node_modules",
+    "should_symlink_venv",
     "task_branch_name",
     "tasks_conflict",
 ]
