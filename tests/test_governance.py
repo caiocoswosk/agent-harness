@@ -716,5 +716,438 @@ class TestV2EnforcementAndTrailers(GovernanceTestBase):
             shutil.rmtree(bare, ignore_errors=True)
 
 
+class TestV210CiReceiptsDeliverAndSync(GovernanceTestBase):
+    """V2-10: CI evidence HMAC receipts, Markdown v2 frontmatter, hybrid verify, deliver, stacked PR & sync."""
+
+    def _write_plugin_module(self, mod_name: str, source: str) -> tuple[pathlib.Path, dict[str, str]]:
+        plugin_dir = pathlib.Path(tempfile.mkdtemp(prefix="agent-harness-v210-plugin-"))
+        self.addCleanup(lambda: shutil.rmtree(plugin_dir, ignore_errors=True))
+        (plugin_dir / f"{mod_name}.py").write_text(source, encoding="utf-8")
+        env = {"PYTHONPATH": f"{plugin_dir}{os.pathsep}{SRC_DIR}"}
+        return plugin_dir, env
+
+    def _prepare_completed_task(
+        self,
+        tid: str,
+        *,
+        owned: str,
+        file_rel: str,
+        depends_on: list[str] | None = None,
+        extra_env: dict[str, str] | None = None,
+        verify_extra: list[str] | None = None,
+    ) -> pathlib.Path:
+        add_args = [
+            "add-task",
+            "--id", tid,
+            "--title", f"Task {tid}",
+            "--plan-doc", "docs/plans/p1.md",
+            "--owned", owned,
+            "--verify", f"python3 -c \"import pathlib; assert pathlib.Path('{file_rel}').exists()\"",
+            "--dod", f"{file_rel} exists",
+        ]
+        for dep in depends_on or []:
+            add_args.extend(["--depends-on", dep])
+        res_add = self.cli(*add_args, env=extra_env)
+        self.assertEqual(res_add.returncode, 0, msg=res_add.stderr)
+
+        claim = self.cli("claim", tid, "--agent", f"worker-{tid}", env=extra_env)
+        self.assertEqual(claim.returncode, 0, msg=claim.stderr)
+        wt_rel = json.loads(claim.stdout)["lease"]["worktree_path"]
+        wt = pathlib.Path(wt_rel) if pathlib.Path(wt_rel).is_absolute() else (self.tmp / wt_rel)
+        target_file = wt / file_rel
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_text(f"content-{tid}\n", encoding="utf-8")
+        git(wt, "add", file_rel)
+        self.assertEqual(git(wt, "commit", "-q", "-m", f"feat: {tid}").returncode, 0)
+
+        ver = self.cli("verify", tid, "--agent", f"worker-{tid}", *(verify_extra or []), env=extra_env)
+        self.assertEqual(ver.returncode, 0, msg=ver.stderr + ver.stdout)
+        comp = self.cli("complete", tid, "--agent", f"worker-{tid}", "--summary", f"done {tid}", env=extra_env)
+        self.assertEqual(comp.returncode, 0, msg=comp.stderr + comp.stdout)
+        return wt
+
+    def test_security_receipt_ci_evidence_hmac_and_validation(self) -> None:
+        from agent_harness.core import security as sec  # noqa: PLC0415
+
+        key = sec.load_or_create_secret(self.tmp)
+        head, tree = sec.head_and_tree(self.tmp)
+
+        # Legacy receipt without ci_evidence remains 100% valid when require_ci=False
+        legacy = sec.build_receipt(
+            task_id="T01",
+            agent_id="w1",
+            attempt=1,
+            worktree=self.tmp,
+            commands=["true"],
+            exit_codes=[0],
+            key=key,
+        )
+        self.assertNotIn("ci_evidence", legacy.to_dict())
+        self.assertEqual(
+            sec.validate_receipt(legacy, key=key, task_id="T01", current_head=head, current_tree=tree),
+            [],
+        )
+        # Missing ci_evidence rejected when require_ci=True
+        missing_probs = sec.validate_receipt(
+            legacy, key=key, task_id="T01", current_head=head, current_tree=tree, require_ci=True
+        )
+        self.assertTrue(any("CI_EVIDENCE_MISSING" in p for p in missing_probs), msg=missing_probs)
+
+        # Valid receipt with ci_evidence bound to current_head
+        valid_ci = {
+            "mode": "hybrid",
+            "provider": "github_actions",
+            "head_sha": head,
+            "sha_verified": True,
+            "passed": True,
+            "runs": [
+                {
+                    "provider": "github_actions",
+                    "run_id": "101",
+                    "workflow_name": "ci.yml",
+                    "conclusion": "success",
+                    "head_sha": head,
+                    "passed": True,
+                }
+            ],
+        }
+        signed = sec.build_receipt(
+            task_id="T01",
+            agent_id="w1",
+            attempt=1,
+            worktree=self.tmp,
+            commands=["true"],
+            exit_codes=[0],
+            key=key,
+            ci_evidence=valid_ci,
+        )
+        self.assertTrue(signed.passed)
+        self.assertIn("ci_evidence", signed.to_dict())
+        self.assertEqual(
+            sec.validate_receipt(signed, key=key, task_id="T01", current_head=head, current_tree=tree, require_ci=True),
+            [],
+        )
+
+        # Tampering with ci_evidence breaks HMAC immediately
+        tampered_dict = signed.to_dict()
+        tampered_dict["ci_evidence"]["provider"] = "tampered_provider"
+        tampered_probs = sec.validate_receipt(
+            tampered_dict, key=key, task_id="T01", current_head=head, current_tree=tree
+        )
+        self.assertTrue(any("HMAC_INVALID" in p for p in tampered_probs), msg=tampered_probs)
+
+        # Mismatched ci_evidence.head_sha (even if freshly signed) is rejected
+        bad_sha_ci = dict(valid_ci, head_sha="0" * 40)
+        bad_sha_receipt = sec.build_receipt(
+            task_id="T01",
+            agent_id="w1",
+            attempt=1,
+            worktree=self.tmp,
+            commands=["true"],
+            exit_codes=[0],
+            key=key,
+            ci_evidence=bad_sha_ci,
+        )
+        self.assertFalse(bad_sha_receipt.passed)
+        bad_probs = sec.validate_receipt(
+            bad_sha_receipt, key=key, task_id="T01", current_head=head, current_tree=tree
+        )
+        self.assertTrue(any("CI_HEAD_SHA_MISMATCH" in p for p in bad_probs), msg=bad_probs)
+
+    def test_markdown_board_optional_v2_frontmatter_roundtrip_and_byte_compat(self) -> None:
+        from agent_harness.core.ports import TaskSpec, TaskStatus  # noqa: PLC0415
+        from agent_harness.providers.markdown_board import parse_task_markdown, serialize_task_markdown  # noqa: PLC0415
+
+        plain = TaskSpec(id="T10", title="Plain task", owned_paths=("src/a.py",), verify_commands=("true",), dod=("ok",))
+        plain_md = serialize_task_markdown(plain)
+        for absent_key in ("workflow_id:", "pr_url:", "pr_number:", "delivery_status:", "repo:", "cross_repo_refs:"):
+            self.assertNotIn(absent_key, plain_md)
+
+        rich = TaskSpec(
+            id="T11",
+            title="PR task",
+            status=TaskStatus.AWAITING_REVIEW,
+            owned_paths=("src/b.py",),
+            verify_commands=("true",),
+            dod=("ok",),
+            repo="api",
+            cross_repo_refs=("core@main:schema.json",),
+            workflow_id="dev-standard",
+            pr_url="https://github.com/acme/repo/pull/42",
+            pr_number=42,
+            delivery_status="awaiting_review",
+        )
+        rich_md = serialize_task_markdown(rich)
+        self.assertIn("workflow_id: dev-standard", rich_md)
+        self.assertIn("pr_number: 42", rich_md)
+        self.assertIn("delivery_status: awaiting_review", rich_md)
+        self.assertIn('pr_url: "https://github.com/acme/repo/pull/42"', rich_md)
+        self.assertIn("repo: api", rich_md)
+        self.assertIn("cross_repo_refs:", rich_md)
+
+        parsed = parse_task_markdown(rich_md)
+        self.assertEqual(parsed.workflow_id, "dev-standard")
+        self.assertEqual(parsed.pr_url, "https://github.com/acme/repo/pull/42")
+        self.assertEqual(parsed.pr_number, 42)
+        self.assertEqual(parsed.delivery_status, "awaiting_review")
+        self.assertEqual(parsed.repo, "api")
+        self.assertEqual(parsed.cross_repo_refs, ("core@main:schema.json",))
+        self.assertEqual(parsed.metadata, {})
+
+    def test_verify_hybrid_mode_with_plugin_ci_provider_and_tamper_rejection(self) -> None:
+        _, env = self._write_plugin_module(
+            "mock_ci_v210",
+            "\n".join(
+                [
+                    "from agent_harness.core.ports import CiCheckResult",
+                    "class MockCiProvider:",
+                    "    def __init__(self, target='', params=None, root=None):",
+                    "        self.params = params or {}",
+                    "    def trigger_or_watch(self, *, branch, head_sha, workflows=(), timeout_sec=600, poll_interval_sec=10):",
+                    "        mode = self.params.get('mode', 'pass')",
+                    "        wf_list = list(workflows) or ['ci.yml']",
+                    "        sha = ('0' * 40) if mode == 'bad_sha' else head_sha",
+                    "        passed = mode == 'pass'",
+                    "        conclusion = 'success' if passed else 'failure'",
+                    "        return [",
+                    "            CiCheckResult(",
+                    "                provider='mock_ci',",
+                    "                run_id='501',",
+                    "                workflow_name=wf,",
+                    "                conclusion=conclusion,",
+                    "                head_sha=sha,",
+                    "                run_url='https://ci.example/runs/501',",
+                    "                passed=passed,",
+                    "                details={'requested_workflow': wf},",
+                    "            )",
+                    "            for wf in wf_list",
+                    "        ]",
+                    "    def get_status(self, *, branch, head_sha, workflows=()):",
+                    "        return self.trigger_or_watch(branch=branch, head_sha=head_sha, workflows=workflows)",
+                ]
+            )
+            + "\n",
+        )
+        tid = self.add_basic_task()["id"]
+        claim = self.cli("claim", tid, "--agent", "w1", env=env)
+        self.assertEqual(claim.returncode, 0, msg=claim.stderr)
+        wt = self.tmp / json.loads(claim.stdout)["lease"]["worktree_path"]
+        (wt / "src/widget").mkdir(parents=True, exist_ok=True)
+        (wt / "src/widget/w.txt").write_text("ok\n", encoding="utf-8")
+        git(wt, "add", "src/widget/w.txt")
+        self.assertEqual(git(wt, "commit", "-q", "-m", "feat: widget").returncode, 0)
+
+        # Mismatched CI head_sha fails hybrid verify (exit 1) and blocks complete (exit 3)
+        bad_ver = self.cli(
+            "verify", tid, "--agent", "w1",
+            "--mode", "hybrid", "--ci-workflow", "ci.yml",
+            "--ci-provider", "plugin://mock_ci_v210:MockCiProvider?mode=bad_sha",
+            env=env,
+        )
+        self.assertEqual(bad_ver.returncode, 1, msg=bad_ver.stdout + bad_ver.stderr)
+        bad_receipt = json.loads(bad_ver.stdout)
+        self.assertFalse(bad_receipt["passed"])
+        self.assertFalse(bad_receipt["ci_evidence"]["passed"])
+        self.assertEqual(self.cli("complete", tid, "--agent", "w1", "--summary", "should fail", env=env).returncode, 3)
+
+        # Passing hybrid verify embeds signed ci_evidence bound to HEAD
+        ok_ver = self.cli(
+            "verify", tid, "--agent", "w1",
+            "--mode", "hybrid", "--ci-workflow", "ci.yml",
+            "--ci-provider", "plugin://mock_ci_v210:MockCiProvider?mode=pass",
+            env=env,
+        )
+        self.assertEqual(ok_ver.returncode, 0, msg=ok_ver.stdout + ok_ver.stderr)
+        receipt = json.loads(ok_ver.stdout)
+        self.assertEqual(receipt["verification_mode"], "hybrid")
+        self.assertTrue(receipt["passed"])
+        self.assertTrue(receipt["ci_evidence"]["passed"])
+        self.assertEqual(receipt["ci_evidence"]["head_sha"], receipt["head_sha"])
+
+        # Tampering ci_evidence on disk causes complete to reject (exit 3)
+        rpath = state_dir_of(self.tmp) / "receipts" / f"{tid}-attempt-1.json"
+        tampered = json.loads(rpath.read_text(encoding="utf-8"))
+        tampered["ci_evidence"]["provider"] = "forged"
+        rpath.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        self.assertEqual(self.cli("complete", tid, "--agent", "w1", "--summary", "tampered", env=env).returncode, 3)
+
+        # Restoring valid signed receipt lets complete & deliver --strategy local-merge succeed
+        rpath.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        self.assertEqual(self.cli("complete", tid, "--agent", "w1", "--summary", "hybrid ok", env=env).returncode, 0)
+        deliv = self.cli("deliver", tid, "--strategy", "local-merge", env=env)
+        self.assertEqual(deliv.returncode, 0, msg=deliv.stderr + deliv.stdout)
+        deliv_data = json.loads(deliv.stdout)
+        self.assertTrue(deliv_data["merged"])
+        self.assertEqual(deliv_data["strategy"], "local-merge")
+        self.assertEqual(self.cli("audit", "--json", env=env).returncode, 0)
+
+    def test_deliver_requires_explicit_strategy_and_supports_branch_only(self) -> None:
+        self._prepare_completed_task("T02", owned="src/b/**", file_rel="src/b/b.txt")
+
+        # Without CLI --strategy or workflow/config delivery block -> refuses with STRATEGY_REQUIRED (exit 2)
+        no_strat = self.cli("deliver", "T02")
+        self.assertEqual(no_strat.returncode, 2)
+        self.assertIn("STRATEGY_REQUIRED", no_strat.stderr)
+
+        # branch-only marks delivered on state
+        bo = self.cli("deliver", "T02", "--strategy", "branch-only")
+        self.assertEqual(bo.returncode, 0, msg=bo.stderr + bo.stdout)
+        bo_data = json.loads(bo.stdout)
+        self.assertTrue(bo_data["delivered"])
+        self.assertEqual(bo_data["status"], "delivered")
+        state = json.loads((state_dir_of(self.tmp) / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["tasks"]["T02"]["status"], "delivered")
+        self.assertEqual(state["tasks"]["T02"]["delivery_status"], "delivered")
+
+    def test_deliver_pull_request_stealth_stacked_pr_and_sync_unlocks_dependents(self) -> None:
+        # Migrate to docs/tasks/ Markdown board so board persistence is verified end-to-end
+        gov_path = self.tmp / ".harness" / "governance.json"
+        gov = json.loads(gov_path.read_text(encoding="utf-8"))
+        gov["orchestrator_paths"].append("docs/tasks/**")
+        gov_path.write_text(json.dumps(gov, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(self.cli("migrate-tasks").returncode, 0)
+        (self.tmp / ".harness" / "tasks.json").unlink()
+        git(self.tmp, "add", "-A")
+        self.assertEqual(git(self.tmp, "commit", "-q", "-m", "chore: markdown board").returncode, 0)
+
+        record_file = self.tmp / ".git" / "mock_pr_log.json"
+        merge_flag_file = self.tmp / ".git" / "mock_pr_merged.flag"
+        _, env = self._write_plugin_module(
+            "mock_delivery_v210",
+            "\n".join(
+                [
+                    "import json, pathlib",
+                    "from agent_harness.core.ports import DeliveryResult",
+                    "class MockDeliveryProvider:",
+                    "    def __init__(self, target='', params=None, root=None):",
+                    "        self.params = params or {}",
+                    "        self.record_path = pathlib.Path(self.params['record'])",
+                    "        self.flag_path = pathlib.Path(self.params['flag'])",
+                    "    def deliver(self, task, *, branch, base_branch='main', title='', body='', strategy='pull-request', merge_owner='human', stealth=False, dry_run=False, metadata=None):",
+                    "        log = json.loads(self.record_path.read_text('utf-8')) if self.record_path.exists() else []",
+                    "        pr_num = 100 + len(log) + 1",
+                    "        log.append({'task_id': task.id, 'branch': branch, 'base_branch': base_branch, 'title': title, 'body': body, 'stealth': stealth, 'pr_number': pr_num})",
+                    "        self.record_path.write_text(json.dumps(log, indent=2), encoding='utf-8')",
+                    "        return DeliveryResult(strategy='pull-request', task_id=task.id, branch=branch, merged=False, pr_number=pr_num, pr_url=f'https://github.com/acme/repo/pull/{pr_num}', status='awaiting_review', details={'base_branch': base_branch, 'stealth': stealth})",
+                    "    def sync_status(self, task, *, branch='', pr_number=None, pr_url=''):",
+                    "        merged = self.flag_path.exists()",
+                    "        return DeliveryResult(strategy='pull-request', task_id=task.id, branch=branch, merged=merged, merge_commit='abc1234567890' if merged else '', pr_number=pr_number, pr_url=pr_url, status='merged' if merged else 'awaiting_review')",
+                ]
+            )
+            + "\n",
+        )
+        provider_uri = f"plugin://mock_delivery_v210:MockDeliveryProvider?record={record_file}&flag={merge_flag_file}"
+
+        # Enable external-ledger stealth trailers + pull-request delivery in config.json
+        cfg = {
+            "schema_version": 2,
+            "project_name": "gov-test",
+            "storage": {
+                "profile": "in-repo-tracked",
+                "harness_home": ".harness",
+                "docs_dir": "docs",
+                "tasks_dir": "docs/tasks",
+                "worktrees_dir": ".worktrees",
+                "trailers": "external-ledger",
+                "lease_sync": "local-only",
+            },
+            "delivery": {
+                "strategy": "pull-request",
+                "merge_owner": "human",
+                "dependent_policy": "wait_for_merge",
+            },
+        }
+        (self.tmp / ".harness" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        git(self.tmp, "add", ".harness/config.json")
+        self.assertEqual(git(self.tmp, "commit", "-q", "-m", "chore: pr config").returncode, 0)
+
+        # Complete T02 and register dependent T03
+        wt2 = self._prepare_completed_task("T02", owned="src/p1/**", file_rel="src/p1/a.txt", extra_env=env)
+        self.assertTrue(wt2.exists())
+        res_t03 = self.cli(
+            "add-task", "--id", "T03", "--title", "Child task", "--plan-doc", "docs/plans/p1.md",
+            "--owned", "src/p2/**", "--verify", "python3 -c \"import pathlib; assert pathlib.Path('src/p2/b.txt').exists()\"",
+            "--dod", "child exists", "--depends-on", "T02", env=env,
+        )
+        self.assertEqual(res_t03.returncode, 0, msg=res_t03.stderr)
+
+        # Deliver T02 via config.json pull-request strategy (no --strategy flag needed!)
+        deliv2 = self.cli("deliver", "T02", "--delivery-provider", provider_uri, env=env)
+        self.assertEqual(deliv2.returncode, 0, msg=deliv2.stderr + deliv2.stdout)
+        d2 = json.loads(deliv2.stdout)
+        self.assertEqual(d2["status"], "awaiting_review")
+        self.assertEqual(d2["pr_number"], 101)
+        self.assertEqual(d2["pr_url"], "https://github.com/acme/repo/pull/101")
+
+        # Stealth PR scrubbing: zero Harness-* trailers or agent-harness branding in PR body/title
+        pr_records = json.loads(record_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(pr_records), 1)
+        self.assertTrue(pr_records[0]["stealth"])
+        self.assertNotIn("Harness-", pr_records[0]["body"])
+        self.assertNotIn("agent-harness", pr_records[0]["body"].lower())
+
+        # Board frontmatter persisted pr_url, pr_number, delivery_status, awaiting_review
+        t02_md = (self.tmp / "docs" / "tasks" / "T02.md").read_text(encoding="utf-8")
+        self.assertIn("status: awaiting_review", t02_md)
+        self.assertIn("pr_number: 101", t02_md)
+        self.assertIn("delivery_status: awaiting_review", t02_md)
+
+        # Under wait_for_merge, T03 is still blocked while T02 is awaiting_review
+        nxt_wait = json.loads(self.cli("next", "--json", env=env).stdout)
+        self.assertNotIn("T03", [t["id"] for t in nxt_wait["ready_wave"]])
+
+        # Switch config.json to stacked_pr -> T03 unlocks immediately while T02 is awaiting_review!
+        cfg["delivery"]["dependent_policy"] = "stacked_pr"
+        (self.tmp / ".harness" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        nxt_stack = json.loads(self.cli("next", "--json", env=env).stdout)
+        self.assertIn("T03", [t["id"] for t in nxt_stack["ready_wave"]])
+
+        # Claim, implement, verify, complete, and deliver T03 as a stacked PR targeting task/t02!
+        c3 = self.cli("claim", "T03", "--agent", "w3", env=env)
+        self.assertEqual(c3.returncode, 0, msg=c3.stderr)
+        wt3 = self.tmp / json.loads(c3.stdout)["lease"]["worktree_path"]
+        (wt3 / "src/p2").mkdir(parents=True, exist_ok=True)
+        (wt3 / "src/p2/b.txt").write_text("child\n", encoding="utf-8")
+        git(wt3, "add", "src/p2/b.txt")
+        self.assertEqual(git(wt3, "commit", "-q", "-m", "feat: child").returncode, 0)
+        self.assertEqual(self.cli("verify", "T03", "--agent", "w3", env=env).returncode, 0)
+        self.assertEqual(self.cli("complete", "T03", "--agent", "w3", "--summary", "child done", env=env).returncode, 0)
+        deliv3 = self.cli("deliver", "T03", "--stacked", "--delivery-provider", provider_uri, env=env)
+        self.assertEqual(deliv3.returncode, 0, msg=deliv3.stderr + deliv3.stdout)
+        pr_records = json.loads(record_file.read_text(encoding="utf-8"))
+        self.assertEqual(pr_records[-1]["task_id"], "T03")
+        self.assertEqual(pr_records[-1]["base_branch"], "task/t02")
+
+        # Register T04 depending on T03 under wait_for_merge -> initially blocked
+        cfg["delivery"]["dependent_policy"] = "wait_for_merge"
+        (self.tmp / ".harness" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        res_t04 = self.cli(
+            "add-task", "--id", "T04", "--title", "After sync", "--plan-doc", "docs/plans/p1.md",
+            "--owned", "src/p3/**", "--verify", "true", "--dod", "ok", "--depends-on", "T03", env=env,
+        )
+        self.assertEqual(res_t04.returncode, 0, msg=res_t04.stderr)
+        self.assertNotIn("T04", [t["id"] for t in json.loads(self.cli("next", "--json", env=env).stdout)["ready_wave"]])
+
+        # Simulate remote PR merge -> `sync --json` transitions T02 & T03 to merged, unlocks T04, and cleans worktrees!
+        merge_flag_file.write_text("merged\n", encoding="utf-8")
+        sync_res = self.cli("sync", "--delivery-provider", provider_uri, "--json", env=env)
+        self.assertEqual(sync_res.returncode, 0, msg=sync_res.stderr + sync_res.stdout)
+        sync_data = json.loads(sync_res.stdout)
+        self.assertIn("T02", sync_data["merged_tasks"])
+        self.assertIn("T03", sync_data["merged_tasks"])
+        self.assertIn("T04", sync_data["unlocked_dependents"])
+        self.assertIn("T04", sync_data["ready_wave"])
+        self.assertFalse(wt2.exists())
+        self.assertFalse(wt3.exists())
+
+        t03_md = (self.tmp / "docs" / "tasks" / "T03.md").read_text(encoding="utf-8")
+        self.assertIn("status: merged", t03_md)
+        self.assertIn("delivery_status: merged", t03_md)
+        events_txt = (state_dir_of(self.tmp) / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("TASK_MERGED", events_txt)
+        nxt_after = json.loads(self.cli("next", "--json", env=env).stdout)
+        self.assertIn("T04", [t["id"] for t in nxt_after["ready_wave"]])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -309,9 +309,23 @@ def build_receipt(
     key: bytes,
     verified_at: str | None = None,
     summary: str = "",
+    ci_evidence: Mapping[str, Any] | None = None,
     git: GitRunner = run_git,
 ) -> VerificationReceipt:
     head_sha, tree_sha = head_and_tree(worktree, git=git)
+    local_ok = bool(commands) and len(exit_codes) == len(commands) and all(c == 0 for c in exit_codes)
+    if ci_evidence:
+        ci_ok = (
+            ci_evidence.get("passed") is True
+            and str(ci_evidence.get("head_sha") or "").strip() == head_sha
+            and (
+                "sha_verified" not in ci_evidence
+                or ci_evidence.get("sha_verified") is True
+            )
+        )
+        passed = (local_ok if commands else True) and ci_ok
+    else:
+        passed = local_ok
     receipt = VerificationReceipt(
         task_id=task_id,
         agent_id=agent_id,
@@ -320,16 +334,62 @@ def build_receipt(
         head_sha=head_sha,
         tree_sha=tree_sha,
         commands=tuple(commands),
-        passed=bool(commands) and len(exit_codes) == len(commands) and all(c == 0 for c in exit_codes),
+        passed=passed,
         exit_codes=tuple(exit_codes),
         worktree_path=str(pathlib.Path(worktree).resolve()),
         summary=summary,
+        ci_evidence=ci_evidence or {},
     )
     return sign_receipt(receipt, key)
 
 
 def _utcnow_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _validate_receipt_ci_evidence(
+    ci_evidence: Mapping[str, Any] | None,
+    *,
+    current_head: str,
+    require_ci: bool = False,
+) -> list[str]:
+    problems: list[str] = []
+    if not ci_evidence:
+        if require_ci:
+            problems.append("CI_EVIDENCE_MISSING: receipt is missing required ci_evidence")
+        return problems
+    if not isinstance(ci_evidence, Mapping):
+        return ["CI_EVIDENCE_MALFORMED: ci_evidence must be a mapping"]
+
+    ev_head = str(ci_evidence.get("head_sha") or "").strip()
+    if ev_head != current_head:
+        problems.append(
+            f"CI_HEAD_SHA_MISMATCH: ci_evidence bound to {ev_head[:12] or '<empty>'}, expected {current_head[:12]}"
+        )
+    if ci_evidence.get("passed") is not True:
+        problems.append("CI_NOT_PASSED: ci_evidence reports CI verification did not pass")
+    if "sha_verified" in ci_evidence and ci_evidence.get("sha_verified") is not True:
+        problems.append("CI_SHA_UNVERIFIED: ci_evidence did not verify head_sha across CI runs")
+
+    runs = ci_evidence.get("runs")
+    if isinstance(runs, (list, tuple)):
+        for run in runs:
+            if not isinstance(run, Mapping):
+                problems.append("CI_RUN_MALFORMED: ci_evidence run entry is not a mapping")
+                continue
+            if "head_sha" in run:
+                run_sha = str(run.get("head_sha") or "").strip()
+                if run_sha != current_head:
+                    problems.append(
+                        f"CI_RUN_HEAD_SHA_MISMATCH: run '{run.get('workflow_name') or run.get('run_id')}' "
+                        f"has head_sha {run_sha[:12] or '<empty>'}, expected {current_head[:12]}"
+                    )
+            if "passed" in run and run.get("passed") is not True:
+                problems.append(
+                    f"CI_RUN_FAILED: run '{run.get('workflow_name') or run.get('run_id')}' "
+                    f"conclusion={run.get('conclusion')!r}"
+                )
+    return problems
 
 
 def validate_receipt(
@@ -342,6 +402,7 @@ def validate_receipt(
     expected_commands: Sequence[str] | None = None,
     agent_id: str | None = None,
     attempt: int | None = None,
+    require_ci: bool = False,
 ) -> list[str]:
     """Return a list of rejection reasons (empty == valid)."""
     if not isinstance(receipt, VerificationReceipt):
@@ -367,6 +428,13 @@ def validate_receipt(
         problems.append(f"HEAD_MOVED: verified {receipt.head_sha[:12]} but HEAD is {current_head[:12]}")
     if receipt.tree_sha != current_tree:
         problems.append(f"TREE_MOVED: verified tree {receipt.tree_sha[:12]} but current tree is {current_tree[:12]}")
+    problems.extend(
+        _validate_receipt_ci_evidence(
+            receipt.ci_evidence,
+            current_head=current_head,
+            require_ci=require_ci,
+        )
+    )
     return problems
 
 
@@ -441,6 +509,7 @@ def gate_complete(
     expected_commands: Sequence[str] | None = None,
     agent_id: str | None = None,
     attempt: int | None = None,
+    require_ci: bool = False,
     git: GitRunner = run_git,
 ) -> None:
     assert_boundaries(check_owned_boundaries(worktree, owned_paths, base_ref, git=git), require_clean=True)
@@ -448,6 +517,7 @@ def gate_complete(
     problems = validate_receipt(
         receipt, key=key, task_id=task_id, current_head=head, current_tree=tree,
         expected_commands=expected_commands, agent_id=agent_id, attempt=attempt,
+        require_ci=require_ci,
     )
     if problems:
         raise SecurityViolation("RECEIPT_REJECTED", "; ".join(problems))
@@ -464,6 +534,7 @@ def gate_merge(
     base_ref: str = "main",
     token: str | None = None,
     require_token: bool = False,
+    require_ci: bool = False,
     git: GitRunner = run_git,
 ) -> tuple[str, str]:
     """Merge gate on the branch ref itself (worktree may be gone). Returns `(head_sha, tree_sha)`."""
@@ -472,7 +543,10 @@ def gate_merge(
     report = check_owned_boundaries(repo, owned_paths, base_ref, head=task_branch, include_uncommitted=False, git=git)
     assert_boundaries(report, require_clean=False)
     head, tree = head_and_tree(repo, task_branch, git=git)
-    problems = validate_receipt(receipt, key=key, task_id=task_id, current_head=head, current_tree=tree)
+    problems = validate_receipt(
+        receipt, key=key, task_id=task_id, current_head=head, current_tree=tree,
+        require_ci=require_ci,
+    )
     if problems:
         raise SecurityViolation("RECEIPT_REJECTED", "; ".join(problems))
     return head, tree

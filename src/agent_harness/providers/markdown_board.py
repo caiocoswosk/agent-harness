@@ -58,7 +58,16 @@ _FRONTMATTER_KEYS: tuple[str, ...] = (
     "metadata",
 )
 
-_STANDARD_SPEC_KEYS = frozenset(_FRONTMATTER_KEYS)
+_OPTIONAL_V2_FRONTMATTER_KEYS: tuple[str, ...] = (
+    "repo",
+    "cross_repo_refs",
+    "workflow_id",
+    "pr_url",
+    "pr_number",
+    "delivery_status",
+)
+
+_STANDARD_SPEC_KEYS = frozenset(_FRONTMATTER_KEYS) | frozenset(_OPTIONAL_V2_FRONTMATTER_KEYS)
 
 _LEGACY_EFFORT_TO_CAPABILITY: Mapping[str, str] = {
     "low": "L2",
@@ -92,6 +101,12 @@ _LEGACY_KNOWN_TASK_KEYS = frozenset(
         "max_attempts",
         "isolation",
         "metadata",
+        "repo",
+        "cross_repo_refs",
+        "workflow_id",
+        "pr_url",
+        "pr_number",
+        "delivery_status",
     }
 )
 
@@ -223,10 +238,14 @@ def serialize_task_markdown(task: TaskSpec) -> str:
     _validate_task_id(task.id)
     data = task.to_dict()
     lines: list[str] = ["---"]
-    for key in _FRONTMATTER_KEYS:
-        value = data[key]
+    ordered_keys = (*_FRONTMATTER_KEYS[:-1], *_OPTIONAL_V2_FRONTMATTER_KEYS, _FRONTMATTER_KEYS[-1])
+    for key in ordered_keys:
+        value = data.get(key)
         if key == "metadata" and not value:
             continue
+        if key in _OPTIONAL_V2_FRONTMATTER_KEYS:
+            if value is None or value == "" or value == []:
+                continue
         if isinstance(value, (list, tuple)):
             if not value:
                 lines.append(f"{key}: []")
@@ -642,6 +661,12 @@ def parse_task_markdown(content: str, *, source: str = "<memory>") -> TaskSpec:
             240 if fm.get("heartbeat_ttl_sec") is None else int(fm["heartbeat_ttl_sec"])
         ),
         "metadata": metadata,
+        "repo": "" if fm.get("repo") is None else str(fm["repo"]),
+        "cross_repo_refs": fm.get("cross_repo_refs") or (),
+        "workflow_id": "" if fm.get("workflow_id") is None else str(fm["workflow_id"]),
+        "pr_url": "" if fm.get("pr_url") is None else str(fm["pr_url"]),
+        "pr_number": None if fm.get("pr_number") is None else int(fm["pr_number"]),
+        "delivery_status": "" if fm.get("delivery_status") is None else str(fm["delivery_status"]),
     }
     return TaskSpec.from_dict(payload)
 
@@ -763,6 +788,16 @@ def legacy_task_to_spec(
         timeout_sec=int(raw_task.get("timeout_sec", 900)),
         heartbeat_ttl_sec=int(raw_task.get("heartbeat_ttl_sec", 240)),
         metadata=metadata,
+        repo=str(raw_task.get("repo") or ""),
+        cross_repo_refs=tuple(str(r) for r in (raw_task.get("cross_repo_refs") or ())),
+        workflow_id=str(raw_task.get("workflow_id") or ""),
+        pr_url=str((raw_state or {}).get("pr_url") or raw_task.get("pr_url") or ""),
+        pr_number=(
+            int(raw_state["pr_number"])
+            if raw_state and raw_state.get("pr_number") is not None
+            else (int(raw_task["pr_number"]) if raw_task.get("pr_number") is not None else None)
+        ),
+        delivery_status=str((raw_state or {}).get("delivery_status") or raw_task.get("delivery_status") or ""),
     )
 
 

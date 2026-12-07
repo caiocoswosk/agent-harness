@@ -41,6 +41,8 @@ CLI_CMD = os.environ.get("HARNESS_CLI_CMD", "agent-harness").strip() or "agent-h
 from agent_harness import __version__
 from agent_harness.core import artifacts as artifacts_core
 from agent_harness.core import capability as cap
+from agent_harness.core import ci_verify as ci_verify_core
+from agent_harness.core import delivery as delivery_core
 from agent_harness.core import doctor as doctor_core
 from agent_harness.core import inspect_repo as inspect_core
 from agent_harness.core import layout as layout_core
@@ -74,10 +76,15 @@ from agent_harness.providers.markdown_board import MarkdownBoardProvider, legacy
 from agent_harness.providers.registry import (
     DEFAULT_BOARD_URI,
     ENV_BOARD_URI,
+    ENV_CI_URI,
     ENV_COORDINATOR_URI,
+    ENV_DELIVERY_URI,
     LOCAL_CONFIG_REL,
     load_board_provider,
+    load_ci_provider,
+    load_delivery_provider,
     load_lease_coordinator,
+    resolve_delivery_and_ci_uris,
     resolve_provider_uris,
 )
 
@@ -426,6 +433,18 @@ def spec_to_legacy_task(spec: TaskSpec) -> dict[str, Any]:
         task["models"] = dict(meta["legacy_models"])
     if "cost_ceiling" in meta:
         task["cost_ceiling"] = meta["cost_ceiling"]
+    if spec.workflow_id:
+        task["workflow_id"] = spec.workflow_id
+    if spec.pr_url:
+        task["pr_url"] = spec.pr_url
+    if spec.pr_number is not None:
+        task["pr_number"] = spec.pr_number
+    if spec.delivery_status:
+        task["delivery_status"] = spec.delivery_status
+    if spec.repo:
+        task["repo"] = spec.repo
+    if spec.cross_repo_refs:
+        task["cross_repo_refs"] = list(spec.cross_repo_refs)
     return task
 
 
@@ -676,6 +695,7 @@ def _task_dict_to_spec(task: dict[str, Any]) -> TaskSpec:
     meta: dict[str, Any] = dict(task.get("metadata") or {})
     if task.get("cost_ceiling") is not None:
         meta["cost_ceiling"] = task["cost_ceiling"]
+    raw_pr_num = task.get("pr_number")
     return TaskSpec(
         id=str(task["id"]),
         title=str(task.get("title", task["id"])),
@@ -690,6 +710,12 @@ def _task_dict_to_spec(task: dict[str, Any]) -> TaskSpec:
         dod=tuple(task.get("dod", ())),
         plan_doc=str(task.get("plan_doc", "")),
         metadata=meta,
+        repo=str(task.get("repo") or ""),
+        cross_repo_refs=tuple(task.get("cross_repo_refs") or ()),
+        workflow_id=str(task.get("workflow_id") or ""),
+        pr_url=str(task.get("pr_url") or ""),
+        pr_number=int(raw_pr_num) if raw_pr_num is not None else None,
+        delivery_status=str(task.get("delivery_status") or ""),
     )
 
 
@@ -747,6 +773,7 @@ def load_tasks_and_routing(root: pathlib.Path) -> tuple[dict[str, Any], dict[str
         routing_doc["_local_adapters"] = adapters
         for eco, mapping in adapters.items():
             routing_doc["ecosystems"][eco] = {"effort_to_model": {e: {"model": str(m)} for e, m in mapping.items()}}
+    tasks_doc["_dependent_policy"] = _resolve_project_dependent_policy(root, layout=lay)
     return tasks_doc, routing_doc
 
 
@@ -980,6 +1007,24 @@ def _reconstruct_task_state(
             ts["summary"] = legacy_st["summary"]
         if legacy_st.get("attempt"):
             ts["attempt"] = int(legacy_st["attempt"])
+    elif spec is not None and spec.status in (TaskStatus.AWAITING_REVIEW, TaskStatus.PR_OPEN):
+        ts["status"] = spec.status.value
+        ts["delivery_status"] = spec.delivery_status or spec.status.value
+        if spec.pr_url:
+            ts["pr_url"] = spec.pr_url
+        if spec.pr_number is not None:
+            ts["pr_number"] = spec.pr_number
+        if legacy_st.get("summary"):
+            ts["summary"] = legacy_st["summary"]
+        if legacy_st.get("attempt"):
+            ts["attempt"] = int(legacy_st["attempt"])
+    elif spec is not None and spec.status == TaskStatus.DELIVERED:
+        ts["status"] = "delivered"
+        ts["delivery_status"] = spec.delivery_status or "delivered"
+        if legacy_st.get("summary"):
+            ts["summary"] = legacy_st["summary"]
+        if legacy_st.get("attempt"):
+            ts["attempt"] = int(legacy_st["attempt"])
     elif spec is not None and spec.status == TaskStatus.BLOCKED:
         ts["status"] = "blocked"
         ts["blocked_reason"] = legacy_st.get("blocked_reason") or "blocked (reconstructed from board)"
@@ -987,6 +1032,13 @@ def _reconstruct_task_state(
             ts["attempt"] = int(legacy_st["attempt"])
         if legacy_st.get("error_history"):
             ts["error_history"] = list(legacy_st["error_history"])
+    if spec is not None:
+        if spec.pr_url and not ts.get("pr_url"):
+            ts["pr_url"] = spec.pr_url
+        if spec.pr_number is not None and ts.get("pr_number") is None:
+            ts["pr_number"] = spec.pr_number
+        if spec.delivery_status and not ts.get("delivery_status"):
+            ts["delivery_status"] = spec.delivery_status
     return ts
 
 
@@ -1056,13 +1108,137 @@ def load_or_init_state(root: pathlib.Path, now: dt.datetime | None = None) -> tu
                 elif gm is not None and (gm["has_trailer"] or board_merged):
                     cur["merge_commit"] = gm["merge_commit"]
                     cur.setdefault("merged_at", gm["merged_at"])
+            if spec is not None:
+                if spec.pr_url and not cur.get("pr_url"):
+                    cur["pr_url"] = spec.pr_url
+                if spec.pr_number is not None and cur.get("pr_number") is None:
+                    cur["pr_number"] = spec.pr_number
+                if spec.delivery_status and not cur.get("delivery_status"):
+                    cur["delivery_status"] = spec.delivery_status
     return state, tasks_doc, routing_doc
 
 
-def _is_dep_satisfied(dep_ts: dict[str, Any], state: dict[str, Any], tasks_doc: dict[str, Any]) -> bool:
-    """In git_worktree + TaskBoardProvider mode, dependents unlock only after parent is merged
-    (unless parent ran under --no-worktree). Non-git ownership_lock preserves status=='done'."""
-    if dep_ts.get("status") != "done":
+def _load_project_config_dict(
+    root: pathlib.Path,
+    layout: layout_core.ProjectLayout | None = None,
+) -> dict[str, Any]:
+    lay = layout if layout is not None else resolve_layout(root)
+    if lay is not None:
+        if lay.config_path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                raw = load_json(lay.config_path)
+                if isinstance(raw, dict):
+                    return raw
+        return dict(lay.config)
+    cfg_path = _harness_home(root) / "config.json"
+    if cfg_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            raw = load_json(cfg_path)
+            if isinstance(raw, dict):
+                return raw
+    return {}
+
+
+def _resolve_task_workflow(
+    root: pathlib.Path,
+    task: dict[str, Any] | None = None,
+    layout: layout_core.ProjectLayout | None = None,
+) -> wf_core.WorkflowDefinition | None:
+    lay = layout if layout is not None else resolve_layout(root)
+    wf_id = ""
+    if task is not None:
+        wf_id = str(task.get("workflow_id") or "").strip()
+    if not wf_id:
+        cfg_doc = _load_project_config_dict(root, lay)
+        wf_id = str(cfg_doc.get("default_workflow") or "").strip()
+    if not wf_id:
+        return None
+    store = _workflow_store(root, lay)
+    with contextlib.suppress(Exception):
+        return store.get_workflow(wf_id)
+    return None
+
+
+def _workflow_delivery_block(wf: wf_core.WorkflowDefinition | None) -> dict[str, Any]:
+    if wf is None:
+        return {}
+    for st in wf.stages:
+        if st.delivery:
+            return dict(st.delivery)
+    return {}
+
+
+def _workflow_verification_block(wf: wf_core.WorkflowDefinition | None) -> dict[str, Any]:
+    if wf is None:
+        return {}
+    for st in wf.stages:
+        if st.verification:
+            return dict(st.verification)
+    return {}
+
+
+def _resolve_project_dependent_policy(
+    root: pathlib.Path,
+    task: dict[str, Any] | None = None,
+    layout: layout_core.ProjectLayout | None = None,
+) -> str:
+    if task is not None:
+        direct = str(task.get("dependent_policy") or (task.get("metadata") or {}).get("dependent_policy") or "").strip().lower()
+        if direct in delivery_core.DEPENDENT_POLICIES:
+            return direct
+    lay = layout if layout is not None else resolve_layout(root)
+    wf = _resolve_task_workflow(root, task, lay)
+    wf_del = _workflow_delivery_block(wf)
+    wf_pol = str(wf_del.get("dependent_policy") or "").strip().lower()
+    if wf_pol in delivery_core.DEPENDENT_POLICIES:
+        return wf_pol
+    cfg_doc = _load_project_config_dict(root, lay)
+    cfg_del = cfg_doc.get("delivery") if isinstance(cfg_doc.get("delivery"), dict) else {}
+    cfg_pol = str(cfg_del.get("dependent_policy") or "").strip().lower()
+    if cfg_pol in delivery_core.DEPENDENT_POLICIES:
+        return cfg_pol
+    return "wait_for_merge"
+
+
+def _task_dependent_policy(
+    task: dict[str, Any] | None,
+    tasks_doc: dict[str, Any],
+    *,
+    override: str | None = None,
+) -> str:
+    if override and override.strip().lower() in delivery_core.DEPENDENT_POLICIES:
+        return override.strip().lower()
+    if task is not None:
+        direct = str(task.get("dependent_policy") or (task.get("metadata") or {}).get("dependent_policy") or "").strip().lower()
+        if direct in delivery_core.DEPENDENT_POLICIES:
+            return direct
+    doc_pol = str(tasks_doc.get("_dependent_policy") or "").strip().lower()
+    if doc_pol in delivery_core.DEPENDENT_POLICIES:
+        return doc_pol
+    return "wait_for_merge"
+
+
+def _is_dep_satisfied(
+    dep_ts: dict[str, Any],
+    state: dict[str, Any],
+    tasks_doc: dict[str, Any],
+    *,
+    dependent_policy: str = "wait_for_merge",
+) -> bool:
+    """Return True when a parent task satisfies a dependent task under `dependent_policy`.
+
+    - `stacked_pr`: unlocks once parent is `awaiting_review`, `pr_open`, `verified`, `done`, `merged`, or `delivered`.
+    - `wait_for_merge` (default): in git_worktree + TaskBoardProvider mode, requires parent to be
+      `merged` / `delivered` (or `done` with `merged_at`/`merge_commit`, unless `--no-worktree`);
+      non-git ownership_lock / legacy json preserves `status == 'done'` (and `merged`/`delivered`).
+    """
+    status = str(dep_ts.get("status") or "").strip().lower()
+    policy = (dependent_policy or "wait_for_merge").strip().lower()
+    if policy == "stacked_pr":
+        return status in ("merged", "done", "delivered", "pr_open", "awaiting_review", "verified")
+    if status in ("merged", "delivered"):
+        return True
+    if status != "done":
         return False
     strict_merge = state.get("isolation_mode") == "git_worktree" and tasks_doc.get("board_source") == "provider"
     if not strict_merge or dep_ts.get("completed_no_worktree"):
@@ -1085,6 +1261,8 @@ def compute_ready_wave(
     state: dict[str, Any],
     tasks_doc: dict[str, Any],
     max_tasks: int | None = None,
+    *,
+    dependent_policy: str | None = None,
 ) -> list[dict[str, Any]]:
     tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
     in_progress_paths: list[str] = []
@@ -1103,7 +1281,11 @@ def compute_ready_wave(
         ts = state["tasks"][tid]
         if ts["status"] != "pending":
             continue
-        deps_done = all(_is_dep_satisfied(state["tasks"][dep], state, tasks_doc) for dep in task.get("depends_on", []))
+        dep_pol = _task_dependent_policy(task, tasks_doc, override=dependent_policy)
+        deps_done = all(
+            _is_dep_satisfied(state["tasks"][dep], state, tasks_doc, dependent_policy=dep_pol)
+            for dep in task.get("depends_on", [])
+        )
         if not deps_done:
             continue
         if owned_sets_overlap(task["owned_paths"], in_progress_paths):
@@ -1136,7 +1318,8 @@ def render_status_markdown(state: dict[str, Any], tasks_doc: dict[str, Any]) -> 
         counts[st] = counts.get(st, 0) + 1
 
     total = len(tasks)
-    pct = int(round((counts["done"] / total) * 100)) if total else 100
+    completed_count = counts.get("done", 0) + counts.get("merged", 0) + counts.get("delivered", 0)
+    pct = int(round((completed_count / total) * 100)) if total else 100
     wave = compute_ready_wave(state, tasks_doc)
     wave_ids = ", ".join(t["id"] for t in wave) if wave else "No ready tasks right now"
 
@@ -1147,7 +1330,7 @@ def render_status_markdown(state: dict[str, Any], tasks_doc: dict[str, Any]) -> 
         "",
         "## Real-Time Summary",
         "",
-        f"- **Progress:** `{counts['done']}/{total}` completed (`{pct}%`)",
+        f"- **Progress:** `{completed_count}/{total}` completed (`{pct}%`)",
         f"- **In Progress:** `{counts['in_progress']}` | **Pending:** `{counts['pending']}` | **Blocked:** `{counts['blocked']}`",
         f"- **Next Conflict-Free Parallel Wave:** `{wave_ids}`",
         "",
@@ -1188,6 +1371,11 @@ def render_status_markdown(state: dict[str, Any], tasks_doc: dict[str, Any]) -> 
     status_icons = {
         "pending": "⏳ pending",
         "in_progress": "🔄 in_progress",
+        "verified": "🔎 verified",
+        "awaiting_review": "👀 awaiting_review",
+        "pr_open": "🔀 pr_open",
+        "delivered": "📦 delivered",
+        "merged": "✅ merged",
         "done": "✅ done",
         "blocked": "🛑 blocked",
     }
@@ -1273,6 +1461,8 @@ def _provision_git_worktree(
     task_id: str,
     owned_paths: list[str] | tuple[str, ...] = (),
     readonly_paths: list[str] | tuple[str, ...] = (),
+    *,
+    base_ref: str = "HEAD",
 ) -> runner_core.WorktreeInfo:
     """Provision an adaptive worktree (full or sparse + dependency isolation) preserving `task/<id>` commits."""
     wt_root = main_checkout_root(root) if _git_repo(root) else root
@@ -1287,7 +1477,7 @@ def _provision_git_worktree(
     return runner_core.provision_worktree(
         wt_root,
         spec,
-        base_ref="HEAD",
+        base_ref=base_ref,
         worktrees_dir=wt_dir,
         preserve_branch=True,
         state_dir=state_dir(root),
@@ -1512,7 +1702,11 @@ def _eligible_pending_tasks(state: dict[str, Any], tasks_doc: dict[str, Any]) ->
         ts = state["tasks"][tid]
         if ts["status"] != "pending":
             continue
-        deps_done = all(_is_dep_satisfied(state["tasks"][dep], state, tasks_doc) for dep in task.get("depends_on", []))
+        dep_pol = _task_dependent_policy(task, tasks_doc)
+        deps_done = all(
+            _is_dep_satisfied(state["tasks"][dep], state, tasks_doc, dependent_policy=dep_pol)
+            for dep in task.get("depends_on", [])
+        )
         if not deps_done:
             continue
         if owned_sets_overlap(task["owned_paths"], in_progress_paths):
@@ -1717,7 +1911,11 @@ def cmd_claim(args: argparse.Namespace) -> int:
             print(f"Task {tid} cannot be claimed (current status: {ts['status']})", file=sys.stderr)
             return 2
 
-        unmet = [dep for dep in task.get("depends_on", []) if not _is_dep_satisfied(state["tasks"][dep], state, tasks_doc)]
+        dep_pol = _task_dependent_policy(task, tasks_doc)
+        unmet = [
+            dep for dep in task.get("depends_on", [])
+            if not _is_dep_satisfied(state["tasks"][dep], state, tasks_doc, dependent_policy=dep_pol)
+        ]
         if unmet:
             print(f"Task {tid} has unmet dependencies: {unmet}", file=sys.stderr)
             return 2
@@ -1850,6 +2048,21 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
         wt_rel: str | None = None
         branch: str | None = None
+        wt_base_ref = "HEAD"
+        lease_base_branch: str | None = None
+        if use_worktree and dep_pol == "stacked_pr" and task.get("depends_on"):
+            unmerged_parents: list[str] = []
+            for dep_id in task.get("depends_on", []):
+                dep_ts = state["tasks"].get(dep_id) or {}
+                dep_status = str(dep_ts.get("status") or "").strip().lower()
+                is_merged = dep_status in ("merged", "delivered") or bool(dep_ts.get("merged_at") or dep_ts.get("merge_commit"))
+                if not is_merged:
+                    unmerged_parents.append(dep_id)
+            if len(unmerged_parents) == 1:
+                parent_branch = delivery_core.default_task_branch(unmerged_parents[0])
+                if run_git(main_checkout_root(root), "rev-parse", "--verify", "--quiet", f"refs/heads/{parent_branch}").returncode == 0:
+                    wt_base_ref = parent_branch
+                    lease_base_branch = parent_branch
         wt_info: runner_core.WorktreeInfo | None = None
         if use_worktree:
             try:
@@ -1858,6 +2071,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
                     tid,
                     owned_paths=task["owned_paths"],
                     readonly_paths=task.get("readonly_paths", ()),
+                    base_ref=wt_base_ref,
                 )
                 wt_rel, branch = wt_info.relative_path, wt_info.branch
             except Exception as exc:
@@ -1902,6 +2116,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
             lease_doc["worktree_mode"] = wt_info.worktree_mode
             if wt_info.sparse_paths:
                 lease_doc["sparse_paths"] = list(wt_info.sparse_paths)
+        if lease_base_branch:
+            lease_doc["base_branch"] = lease_base_branch
         if verified_grant is not None:
             lease_doc["capability"] = verified_grant.required_level
             lease_doc["selector"] = verified_grant.selector
@@ -2238,6 +2454,7 @@ def build_verification_receipt(
     cmd_timeout: int | None = None,
     keep_going: bool = False,
     now_override: str | None = None,
+    base_ref: str | None = None,
 ) -> dict[str, Any]:
     """Run `verify_commands` + the committed/uncommitted owned_paths boundary check and build a signed receipt.
 
@@ -2282,7 +2499,7 @@ def build_verification_receipt(
             if not keep_going:
                 break
 
-    boundary_errors = committed_boundary_violations(root, exec_cwd, task["owned_paths"])
+    boundary_errors = committed_boundary_violations(root, exec_cwd, task["owned_paths"], base_ref=base_ref)
     if boundary_errors:
         all_passed = False
         results.append({"command": "<harness: committed + uncommitted owned_paths boundary>", "exit_code": 3,
@@ -2307,6 +2524,37 @@ def build_verification_receipt(
     return receipt
 
 
+def _resolve_cli_verification_settings(
+    root: pathlib.Path,
+    task: dict[str, Any],
+    args: argparse.Namespace,
+) -> tuple[str, list[str], bool]:
+    """Resolve `(mode, ci_workflows, push_before_ci)` from CLI flags > workflow > config.json."""
+    lay = resolve_layout(root)
+    wf = _resolve_task_workflow(root, task, lay)
+    wf_ver = _workflow_verification_block(wf)
+    cfg_doc = _load_project_config_dict(root, lay)
+    cfg_ver = cfg_doc.get("verification") if isinstance(cfg_doc.get("verification"), dict) else {}
+
+    merged_ver: dict[str, Any] = {}
+    merged_ver.update(cfg_ver)
+    merged_ver.update(wf_ver)
+
+    explicit_mode = getattr(args, "mode", None)
+    explicit_wfs_raw = getattr(args, "ci_workflow", None) or []
+    explicit_wfs = [str(w).strip() for w in explicit_wfs_raw if str(w).strip()] or None
+
+    resolved = ci_verify_core.resolve_verification_config(
+        merged_ver,
+        explicit_mode=explicit_mode,
+        explicit_ci_workflows=explicit_wfs,
+        task=_task_dict_to_spec(task),
+    )
+    push_flag = bool(getattr(args, "push", False))
+    push_before_ci = push_flag or bool(merged_ver.get("push", False))
+    return str(resolved["mode"]), list(resolved["ci_workflows"]), push_before_ci
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.root).resolve()
     now = utc_now(args.now)
@@ -2326,6 +2574,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
         attempt = ts["attempt"]
         claimed_at = lease["claimed_at"]
+        lease_branch = str(lease.get("branch") or "")
+        lease_base_branch = lease.get("base_branch")
         if lease.get("worktree_path"):
             assigned_wt = resolve_worktree_path(root, lease["worktree_path"])
             try:
@@ -2345,12 +2595,107 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 )
                 return 3
             exec_cwd = root
+        try:
+            ver_mode, ci_workflows, push_before_ci = _resolve_cli_verification_settings(root, task, args)
+        except ci_verify_core.CiVerificationError as exc:
+            print(f"VERIFY ERROR: {exc}", file=sys.stderr)
+            return 2
         commands = list(task["verify_commands"])
-        append_event(root, "VERIFY_STARTED", {"task_id": tid, "agent_id": args.agent, "attempt": attempt, "cwd": str(exec_cwd)}, now=now)
+        append_event(
+            root,
+            "VERIFY_STARTED",
+            {
+                "task_id": tid,
+                "agent_id": args.agent,
+                "attempt": attempt,
+                "cwd": str(exec_cwd),
+                "mode": ver_mode,
+            },
+            now=now,
+        )
 
     # Execute verification commands OUTSIDE the global harness lock so other parallel subagents are never blocked!
-    receipt = build_verification_receipt(root, task, exec_cwd, args.agent, attempt, claimed_at,
-                                         cmd_timeout=args.cmd_timeout, keep_going=args.keep_going, now_override=args.now)
+    if ver_mode == "local":
+        receipt = build_verification_receipt(
+            root,
+            task,
+            exec_cwd,
+            args.agent,
+            attempt,
+            claimed_at,
+            cmd_timeout=args.cmd_timeout,
+            keep_going=args.keep_going,
+            now_override=args.now,
+            base_ref=lease_base_branch,
+        )
+    else:
+        if _git_repo(exec_cwd):
+            dirty = [
+                p for p in sec.uncommitted_changes(exec_cwd)
+                if not p.startswith(".worktrees/") and not _is_managed_dep_symlink(exec_cwd, p)
+            ]
+            if dirty:
+                print(
+                    f"HARD GATE REJECTED: DIRTY_WORKTREE: commit all changes before {ver_mode} verification: {dirty}",
+                    file=sys.stderr,
+                )
+                return 3
+        try:
+            ci_provider = load_ci_provider(
+                uri=getattr(args, "ci_provider", None),
+                root=_config_root(root),
+            )
+            hybrid_res = ci_verify_core.verify_task_with_mode(
+                mode=ver_mode,
+                worktree=exec_cwd,
+                branch=lease_branch,
+                local_commands=commands if ver_mode == "hybrid" else (),
+                ci_workflows=ci_workflows,
+                ci_provider=ci_provider,
+                push_before_ci=push_before_ci,
+                require_clean_worktree=False,
+                cmd_timeout=args.cmd_timeout,
+                keep_going=args.keep_going,
+            )
+        except (ci_verify_core.CiVerificationError, HarnessError) as exc:
+            print(f"VERIFY ERROR ({ver_mode}): {exc}", file=sys.stderr)
+            return 1
+
+        results: list[dict[str, Any]] = [r.to_dict() for r in hybrid_res.local_results]
+        all_passed = bool(hybrid_res.passed)
+        boundary_errors = committed_boundary_violations(root, exec_cwd, task["owned_paths"], base_ref=lease_base_branch)
+        if boundary_errors:
+            all_passed = False
+            results.append(
+                {
+                    "command": "<harness: committed + uncommitted owned_paths boundary>",
+                    "exit_code": 3,
+                    "duration_ms": 0,
+                    "stdout_tail": "",
+                    "stderr_tail": "; ".join(boundary_errors),
+                }
+            )
+        verified_now = utc_now(args.now)
+        hybrid_dict = hybrid_res.to_dict()
+        ci_ev = hybrid_dict.get("ci_evidence") or {}
+        receipt = {
+            "task_id": task["id"],
+            "attempt": attempt,
+            "agent_id": args.agent,
+            "claimed_at": claimed_at,
+            "verified_at": iso_format(verified_now),
+            "cwd": str(exec_cwd),
+            "verification_mode": ver_mode,
+            "commands": commands if ver_mode == "hybrid" else [],
+            "results": results,
+            "passed": all_passed,
+            "head_sha": hybrid_res.head_sha,
+            "tree_sha": hybrid_res.tree_sha,
+            "ci_evidence": ci_ev,
+        }
+        receipt["digest"] = receipt_digest(receipt)
+        receipt["hmac"] = receipt_hmac(root, receipt)
+
     all_passed = bool(receipt["passed"])
     results = receipt["results"]
     verified_now = utc_now(args.now)
@@ -2362,25 +2707,33 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if ts.get("lease") and ts["lease"].get("agent_id") == args.agent and ts["lease"].get("claimed_at") == claimed_at:
             rpath = receipt_path_for(root, tid, attempt)
             atomic_write_json(rpath, receipt)
-            ts["last_verification"] = {
+            lv_entry: dict[str, Any] = {
                 "attempt": attempt,
                 "passed": all_passed,
                 "verified_at": receipt["verified_at"],
                 "receipt": str(display_path(rpath, root)),
                 "exit_codes": [r["exit_code"] for r in results],
             }
+            if ver_mode != "local":
+                lv_entry["mode"] = ver_mode
+                lv_entry["ci_passed"] = bool((receipt.get("ci_evidence") or {}).get("passed", False))
+            ts["last_verification"] = lv_entry
             # Renew heartbeat automatically on verify
             ts["lease"]["last_heartbeat"] = iso_format(verified_now)
             persist_state(root, state, tasks_doc, now=verified_now)
+            ev_payload: dict[str, Any] = {
+                "task_id": tid,
+                "agent_id": args.agent,
+                "attempt": attempt,
+                "exit_codes": [r["exit_code"] for r in results],
+            }
+            if ver_mode != "local":
+                ev_payload["mode"] = ver_mode
+                ev_payload["ci_passed"] = bool((receipt.get("ci_evidence") or {}).get("passed", False))
             append_event(
                 root,
                 "VERIFY_PASSED" if all_passed else "VERIFY_FAILED",
-                {
-                    "task_id": tid,
-                    "agent_id": args.agent,
-                    "attempt": attempt,
-                    "exit_codes": [r["exit_code"] for r in results],
-                },
+                ev_payload,
                 now=verified_now,
             )
 
@@ -2437,16 +2790,25 @@ def cmd_complete(args: argparse.Namespace) -> int:
         if not verified_dt or not claimed_dt or verified_dt < claimed_dt:
             print("HARD GATE REJECTED: Verification receipt predates current claim.", file=sys.stderr)
             return 3
-        if receipt.get("commands") != task["verify_commands"] or len(receipt.get("results", [])) != len(task["verify_commands"]):
-            print("HARD GATE REJECTED: Receipt commands do not match task verify_commands.", file=sys.stderr)
-            return 3
-        if any(r.get("exit_code") != 0 for r in receipt["results"]):
+        ver_mode = str(receipt.get("verification_mode") or "local").strip().lower()
+        if ver_mode == "ci":
+            if not receipt.get("ci_evidence"):
+                print("HARD GATE REJECTED: CI-mode receipt is missing ci_evidence.", file=sys.stderr)
+                return 3
+        else:
+            if receipt.get("commands") != task["verify_commands"] or len(receipt.get("results", [])) != len(task["verify_commands"]):
+                print("HARD GATE REJECTED: Receipt commands do not match task verify_commands.", file=sys.stderr)
+                return 3
+        if any(r.get("exit_code") != 0 for r in receipt.get("results", [])):
             print("HARD GATE REJECTED: One or more verification commands failed.", file=sys.stderr)
             return 3
 
         # Ownership boundary enforcement when git is active
+        lease_base_branch = lease.get("base_branch")
         if not args.skip_ownership_check:
-            violations = check_git_owned_boundaries(exec_cwd, task["owned_paths"]) + committed_boundary_violations(root, exec_cwd, task["owned_paths"])
+            violations = check_git_owned_boundaries(exec_cwd, task["owned_paths"]) + committed_boundary_violations(
+                root, exec_cwd, task["owned_paths"], base_ref=lease_base_branch
+            )
             if violations:
                 print(
                     f"HARD GATE REJECTED: Modified files outside owned_paths for {tid}: {violations}",
@@ -2454,7 +2816,9 @@ def cmd_complete(args: argparse.Namespace) -> int:
                 )
                 return 3
 
-        worktree_info = {"worktree_path": lease.get("worktree_path"), "branch": lease.get("branch")}
+        worktree_info: dict[str, Any] = {"worktree_path": lease.get("worktree_path"), "branch": lease.get("branch")}
+        if lease_base_branch:
+            worktree_info["base_branch"] = lease_base_branch
         no_worktree_claim = bool(lease.get("no_worktree") or not lease.get("worktree_path"))
         if _should_sync_coordinator(root, lease):
             coord = _coordinator(root, now=now)
@@ -2473,6 +2837,7 @@ def cmd_complete(args: argparse.Namespace) -> int:
                     worktree_path=str(exec_cwd),
                     hmac_sha256=str(receipt.get("hmac") or ""),
                     summary=args.summary or "",
+                    ci_evidence=receipt.get("ci_evidence") or {},
                 )
                 _with_coord_offline_fallback(coord, lambda: coord.mark_verified(tid, args.agent, typed_receipt))
 
@@ -2966,7 +3331,32 @@ def cmd_add_task(args: argparse.Namespace) -> int:
     return 0
 
 
-def latest_receipt_check(root: pathlib.Path, tid: str, ts: dict[str, Any], *, require_hmac: bool = False) -> str | None:
+def _validate_receipt_ci_evidence_dict(
+    receipt: dict[str, Any],
+    expected_head: str,
+    *,
+    require_ci: bool = False,
+) -> str | None:
+    ci_ev = receipt.get("ci_evidence")
+    problems = sec._validate_receipt_ci_evidence(
+        ci_ev if isinstance(ci_ev, dict) else (ci_ev if ci_ev else None),
+        current_head=expected_head,
+        require_ci=require_ci,
+    )
+    if problems:
+        return "; ".join(problems)
+    return None
+
+
+def latest_receipt_check(
+    root: pathlib.Path,
+    tid: str,
+    ts: dict[str, Any],
+    *,
+    require_hmac: bool = False,
+    expected_head: str | None = None,
+    require_ci: bool = False,
+) -> str | None:
     """Return None when the current attempt has a passing, untampered receipt; else an error message."""
     rpath = receipt_path_for(root, tid, ts.get("attempt", 1))
     if not rpath.exists():
@@ -2980,8 +3370,16 @@ def latest_receipt_check(root: pathlib.Path, tid: str, ts: dict[str, Any], *, re
     if (require_hmac or "hmac" in receipt) and not hmac_matches(root, receipt):
         return f"receipt HMAC mismatch in {display_path(rpath, root)} (forged or signed with another secret)"
     results = receipt.get("results") or []
-    if not receipt.get("passed") or not results or any(r.get("exit_code") != 0 for r in results):
+    ci_ev = receipt.get("ci_evidence")
+    ver_mode = str(receipt.get("verification_mode") or "local").strip().lower()
+    if not receipt.get("passed") or any(r.get("exit_code") != 0 for r in results):
         return f"receipt {display_path(rpath, root)} did not pass"
+    if not results and not (ver_mode == "ci" and ci_ev):
+        return f"receipt {display_path(rpath, root)} did not pass"
+    check_head = str(expected_head or receipt.get("head_sha") or "").strip()
+    ci_problem = _validate_receipt_ci_evidence_dict(receipt, check_head, require_ci=require_ci)
+    if ci_problem:
+        return f"receipt {display_path(rpath, root)} CI evidence invalid: {ci_problem}"
     return None
 
 
@@ -3020,7 +3418,54 @@ def delete_merged_task_branch(
     return result
 
 
-def cmd_merge(args: argparse.Namespace) -> int:
+def _build_tasks_spec_map(
+    root: pathlib.Path,
+    state: dict[str, Any],
+    tasks_doc: dict[str, Any],
+) -> dict[str, TaskSpec]:
+    """Build live `TaskSpec` objects combining board definitions with current runtime `state.json`."""
+    board_specs = _load_board_specs_map(root) if _board_active(main_checkout_root(root)) else {}
+    specs: dict[str, TaskSpec] = {}
+    for task in tasks_doc.get("tasks", []):
+        tid = str(task["id"])
+        base_spec = board_specs.get(tid) or _task_dict_to_spec(task)
+        ts = state.get("tasks", {}).get(tid) or {}
+        raw_st = str(ts.get("status") or base_spec.status.value).strip().lower()
+        if raw_st == "merged" or (
+            raw_st == "done" and (ts.get("merged_at") or ts.get("merge_commit") or ts.get("completed_no_worktree"))
+        ):
+            eff_status = TaskStatus.MERGED
+        elif raw_st == "done":
+            eff_status = TaskStatus.VERIFIED
+        else:
+            try:
+                eff_status = TaskStatus.coerce(raw_st)
+            except ValueError:
+                eff_status = base_spec.status
+
+        pr_url = str(ts.get("pr_url") or base_spec.pr_url or "")
+        raw_pr_num = ts.get("pr_number") if ts.get("pr_number") is not None else base_spec.pr_number
+        pr_number = int(raw_pr_num) if raw_pr_num is not None else None
+        delivery_status = str(ts.get("delivery_status") or base_spec.delivery_status or "")
+        merge_commit = ts.get("merge_commit") or base_spec.merge_commit
+
+        specs[tid] = dataclasses.replace(
+            base_spec,
+            status=eff_status,
+            merge_commit=merge_commit,
+            pr_url=pr_url,
+            pr_number=pr_number,
+            delivery_status=delivery_status,
+        )
+    return specs
+
+
+def _execute_local_merge(
+    args: argparse.Namespace,
+    *,
+    default_into: str | None = None,
+    include_strategy_field: bool = False,
+) -> int:
     root = pathlib.Path(args.root).resolve()
     now = utc_now(args.now)
     lay = resolve_layout(root)
@@ -3028,7 +3473,12 @@ def cmd_merge(args: argparse.Namespace) -> int:
     is_stealth = bool(lay is not None and lay.is_stealth)
     local_only = bool(lay is not None and lay.lease_sync == "local-only")
     gov = load_governance(root)
-    into = args.into or gov.get("protected_branch", "main")
+    into = (
+        getattr(args, "into", None)
+        or getattr(args, "base", None)
+        or default_into
+        or gov.get("protected_branch", "main")
+    )
     with harness_lock(root):
         state, tasks_doc, _ = load_or_init_state(root, now=now)
         tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
@@ -3092,6 +3542,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 3
+        ci_problem = _validate_receipt_ci_evidence_dict(receipt, str(receipt["head_sha"]))
+        if ci_problem:
+            print(f"MERGE REJECTED: {tid}: CI evidence invalid: {ci_problem}.", file=sys.stderr)
+            return 3
         try:
             bad = sec.check_owned_boundaries(root, task["owned_paths"], into, head=branch, include_uncommitted=False).violations
         except Exception:
@@ -3120,7 +3574,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
             message += "\n\n" + "\n".join(extra_trailers)
 
         if args.dry_run:
-            print(json.dumps({
+            dry_out: dict[str, Any] = {
                 "dry_run": True,
                 "task_id": tid,
                 "branch": branch,
@@ -3128,7 +3582,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 "commits": ahead,
                 "message": message,
                 "trailer_mode": trailer_mode,
-            }, indent=2, ensure_ascii=False))
+            }
+            if include_strategy_field:
+                dry_out["strategy"] = "local-merge"
+            print(json.dumps(dry_out, indent=2, ensure_ascii=False))
             return 0
 
         # Prepare optional tracked in-repo Markdown task file to fold `status: merged` into the single merge commit.
@@ -3213,6 +3670,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 print(f"WARNING: {deleted_branch['warning']}", file=sys.stderr)
         ts["merged_at"] = iso_format(now)
         ts["merge_commit"] = merge_commit
+        ts["delivery_status"] = "merged"
         persist_state(root, state, tasks_doc, now=now)
         if not folded_board:
             sync_board_status(root, tid, "merged", merge_commit)
@@ -3229,7 +3687,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
             },
             now=now,
         )
-    print(json.dumps({
+    out: dict[str, Any] = {
         "merged": True,
         "task_id": tid,
         "branch": branch,
@@ -3238,7 +3696,442 @@ def cmd_merge(args: argparse.Namespace) -> int:
         "commits": ahead,
         "branch_deleted": deleted_branch,
         "trailer_mode": trailer_mode,
-    }, indent=2, ensure_ascii=False))
+    }
+    if include_strategy_field:
+        out["strategy"] = "local-merge"
+        out["delivered"] = True
+        out["status"] = "merged"
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    """Backwards-compatible alias for `deliver --strategy local-merge`."""
+    return _execute_local_merge(args, include_strategy_field=False)
+
+
+def cmd_deliver(args: argparse.Namespace) -> int:
+    """Deliver a verified task branch using an explicit strategy (`local-merge`, `pull-request`, `branch-only`)."""
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    lay = resolve_layout(root)
+    gov = load_governance(root)
+    protected = gov.get("protected_branch", "main")
+    cfg_doc = _load_project_config_dict(root, lay)
+    cfg_delivery = cfg_doc.get("delivery") if isinstance(cfg_doc.get("delivery"), dict) else {}
+    local_only = bool(lay is not None and lay.lease_sync == "local-only")
+    default_stealth = bool(lay is not None and (lay.is_stealth or lay.trailers != "commit"))
+
+    with harness_lock(root):
+        state, tasks_doc, _ = load_or_init_state(root, now=now)
+        tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
+        tid = args.task_id
+        if tid not in tasks_by_id:
+            print(f"Unknown task: {tid}", file=sys.stderr)
+            return 1
+        task = tasks_by_id[tid]
+        ts = state["tasks"][tid]
+
+        wf = _resolve_task_workflow(root, task, lay)
+        wf_delivery = _workflow_delivery_block(wf)
+
+        dep_policy_override = getattr(args, "dependent_policy", None)
+        if getattr(args, "stacked", False) and not dep_policy_override:
+            dep_policy_override = "stacked_pr"
+
+        explicit_base = getattr(args, "base", None) or getattr(args, "into", None)
+        remote_name = (
+            str(wf_delivery.get("remote") or "").strip()
+            or str(cfg_delivery.get("remote") or "").strip()
+            or "origin"
+        )
+        push_arg = getattr(args, "push", None)
+        if push_arg is not None:
+            effective_push: bool | None = bool(push_arg)
+        elif "push" in wf_delivery or "push" in cfg_delivery:
+            effective_push = None
+        elif local_only:
+            effective_push = False
+        else:
+            remotes = run_git(main_checkout_root(root), "remote").stdout.split() if _git_repo(root) else []
+            effective_push = remote_name in remotes
+
+        try:
+            policy = delivery_core.resolve_delivery_policy(
+                strategy=getattr(args, "strategy", None),
+                workflow_delivery=wf_delivery,
+                config_delivery=cfg_delivery,
+                merge_owner=getattr(args, "merge_owner", None),
+                dependent_policy=dep_policy_override,
+                base_branch=protected if not wf_delivery.get("base_branch") and not cfg_delivery.get("base_branch") else None,
+                stealth=True if default_stealth else None,
+                draft=getattr(args, "draft", None),
+                push=effective_push,
+            )
+        except delivery_core.DeliveryError as exc:
+            print(f"DELIVERY REJECTED: {exc}", file=sys.stderr)
+            return 2
+
+    if policy.strategy == "local-merge":
+        return _execute_local_merge(args, default_into=policy.base_branch, include_strategy_field=True)
+
+    with harness_lock(root):
+        state, tasks_doc, _ = load_or_init_state(root, now=now)
+        tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
+        tid = args.task_id
+        task = tasks_by_id[tid]
+        ts = state["tasks"][tid]
+
+        allowed_statuses = {"done", "verified"}
+        if policy.strategy == "pull-request":
+            allowed_statuses.update({"awaiting_review", "pr_open"})
+        if ts["status"] not in allowed_statuses:
+            print(f"DELIVERY REJECTED: {tid} is not ready for delivery (status: {ts['status']}).", file=sys.stderr)
+            return 3
+
+        branch = (ts.get("completed_worktree") or {}).get("branch") or delivery_core.default_task_branch(tid)
+        main_root = main_checkout_root(root) if _git_repo(root) else root
+        if run_git(main_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+            print(f"DELIVERY REJECTED: branch {branch} does not exist.", file=sys.stderr)
+            return 2
+
+        default_wt = str(lay.worktrees_dir / tid) if lay is not None else f"{WORKTREES_DIR_NAME}/{tid}"
+        wt_rel = (ts.get("completed_worktree") or {}).get("worktree_path") or default_wt
+        wt_dir = resolve_worktree_path(root, wt_rel)
+        if wt_dir.exists():
+            wt_dirty = [
+                ln for ln in run_git(wt_dir, "status", "--porcelain").stdout.splitlines()
+                if ln.strip() and not _is_managed_dep_symlink(wt_dir, ln[3:].strip().strip('"').split(" -> ")[-1])
+            ]
+            if wt_dirty:
+                print(
+                    f"DELIVERY REJECTED: worktree {wt_rel} has uncommitted changes (commit them on {branch} first):\n"
+                    + "\n".join(wt_dirty),
+                    file=sys.stderr,
+                )
+                return 2
+
+        branch_head = run_git(main_root, "rev-parse", f"{branch}^{{commit}}").stdout.strip()
+        branch_tree = run_git(main_root, "rev-parse", f"{branch}^{{tree}}").stdout.strip()
+        problem = latest_receipt_check(root, tid, ts, require_hmac=True)
+        if problem:
+            print(f"DELIVERY REJECTED: {tid}: {problem}.", file=sys.stderr)
+            return 3
+        receipt = load_json(receipt_path_for(root, tid, ts.get("attempt", 1)))
+        if not receipt.get("head_sha") or not receipt.get("tree_sha"):
+            print(
+                f"DELIVERY REJECTED: {tid}: verification receipt missing mandatory head_sha/tree_sha binding.",
+                file=sys.stderr,
+            )
+            return 3
+        if receipt["tree_sha"] != branch_tree:
+            print(
+                f"DELIVERY REJECTED: {branch} tree {branch_tree[:10]} differs from verified tree "
+                f"{receipt['tree_sha'][:10]} (moved after verify).",
+                file=sys.stderr,
+            )
+            return 3
+        if run_git(main_root, "merge-base", "--is-ancestor", receipt["head_sha"], branch_head).returncode != 0:
+            print(
+                f"DELIVERY REJECTED: {branch} head {branch_head[:10]} is not descended from verified head "
+                f"{receipt['head_sha'][:10]} (moved after verify).",
+                file=sys.stderr,
+            )
+            return 3
+        ci_problem = _validate_receipt_ci_evidence_dict(receipt, str(receipt["head_sha"]))
+        if ci_problem:
+            print(f"DELIVERY REJECTED: {tid}: CI evidence invalid: {ci_problem}.", file=sys.stderr)
+            return 3
+
+        tasks_by_id_specs = _build_tasks_spec_map(root, state, tasks_doc)
+        task_spec = tasks_by_id_specs[tid]
+
+        boundary_base = (ts.get("completed_worktree") or {}).get("base_branch") or explicit_base or protected
+        if run_git(main_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{boundary_base}").returncode != 0:
+            boundary_base = protected
+        try:
+            bad = sec.check_owned_boundaries(
+                main_root,
+                task["owned_paths"],
+                boundary_base,
+                head=branch,
+                include_uncommitted=False,
+            ).violations
+        except Exception:
+            bad = ()
+        if bad:
+            print(f"DELIVERY REJECTED: {branch} commits files outside owned_paths: {list(bad)}", file=sys.stderr)
+            return 3
+
+        provider = None
+        if policy.strategy == "pull-request":
+            try:
+                provider = load_delivery_provider(
+                    uri=getattr(args, "delivery_provider", None),
+                    root=_config_root(root),
+                )
+            except HarnessError as exc:
+                print(f"DELIVERY REJECTED: {exc}", file=sys.stderr)
+                return 2
+
+        receipt_for_pr = dict(receipt)
+        if "exit_codes" not in receipt_for_pr and isinstance(receipt.get("results"), list):
+            receipt_for_pr["exit_codes"] = [int(r.get("exit_code", 0)) for r in receipt["results"]]
+        if "hmac_sha256" not in receipt_for_pr and receipt.get("hmac"):
+            receipt_for_pr["hmac_sha256"] = receipt["hmac"]
+
+        try:
+            result = delivery_core.deliver_task(
+                task_spec,
+                policy=policy,
+                branch=branch,
+                repo_root=main_root,
+                delivery_provider=provider,
+                receipt=receipt_for_pr,
+                ci_evidence=receipt.get("ci_evidence") if isinstance(receipt.get("ci_evidence"), dict) else None,
+                summary=str(ts.get("summary") or ""),
+                tasks_by_id=tasks_by_id_specs,
+                explicit_base=explicit_base,
+                extra_trailers=list(getattr(args, "trailer", None) or []),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        except (delivery_core.DeliveryError, HarnessError) as exc:
+            print(f"DELIVERY FAILED: {exc}", file=sys.stderr)
+            return 1
+
+        if getattr(args, "dry_run", False):
+            out_dry = result.to_dict()
+            out_dry["dry_run"] = True
+            out_dry["policy"] = policy.to_dict()
+            print(json.dumps(out_dry, indent=2, ensure_ascii=False))
+            return 0
+
+        if policy.strategy == "branch-only":
+            new_status = TaskStatus.DELIVERED.value
+            ts["status"] = new_status
+            ts["delivery_status"] = new_status
+            ts["delivered_at"] = iso_format(now)
+            persist_state(root, state, tasks_doc, now=now)
+            _sync_board_delivery_fields(root, tid, status=new_status, delivery_status=new_status)
+            append_event(
+                root,
+                "TASK_DELIVERED",
+                {
+                    "task_id": tid,
+                    "strategy": "branch-only",
+                    "branch": branch,
+                    "status": new_status,
+                },
+                now=now,
+            )
+        else:
+            if result.merged or result.status == TaskStatus.MERGED.value:
+                new_status = TaskStatus.MERGED.value
+                ts["status"] = new_status
+                ts["delivery_status"] = new_status
+                ts["merged_at"] = iso_format(now)
+                if result.merge_commit:
+                    ts["merge_commit"] = result.merge_commit
+                if wt_dir.exists():
+                    cleanup_git_worktree(root, wt_rel)
+                    run_git(main_root, "worktree", "prune")
+            else:
+                new_status = (
+                    result.status
+                    if result.status in (TaskStatus.AWAITING_REVIEW.value, TaskStatus.PR_OPEN.value)
+                    else TaskStatus.AWAITING_REVIEW.value
+                )
+                ts["status"] = new_status
+                ts["delivery_status"] = new_status
+                ts["delivered_at"] = iso_format(now)
+
+            if result.pr_url:
+                ts["pr_url"] = result.pr_url
+            if result.pr_number is not None:
+                ts["pr_number"] = result.pr_number
+            persist_state(root, state, tasks_doc, now=now)
+            _sync_board_delivery_fields(
+                root,
+                tid,
+                status=new_status,
+                merge_commit=result.merge_commit or None,
+                pr_url=result.pr_url or None,
+                pr_number=result.pr_number,
+                delivery_status=new_status,
+            )
+            append_event(
+                root,
+                "TASK_DELIVERED",
+                {
+                    "task_id": tid,
+                    "strategy": "pull-request",
+                    "branch": branch,
+                    "status": new_status,
+                    "pr_number": result.pr_number,
+                    "pr_url": result.pr_url,
+                    "merged": result.merged,
+                    "stealth": policy.stealth,
+                },
+                now=now,
+            )
+            if result.merged:
+                append_event(
+                    root,
+                    "TASK_MERGED",
+                    {
+                        "task_id": tid,
+                        "branch": branch,
+                        "merge_commit": result.merge_commit,
+                        "pr_number": result.pr_number,
+                        "pr_url": result.pr_url,
+                        "source": "deliver",
+                    },
+                    now=now,
+                )
+
+    out_payload = result.to_dict()
+    out_payload["delivered"] = True
+    out_payload["status"] = new_status
+    out_payload["policy"] = policy.to_dict()
+    print(json.dumps(out_payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Synchronize open PR deliveries via DeliveryProvider, unlock dependents, and clean completed worktrees."""
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+    lay = resolve_layout(root)
+    main_root = main_checkout_root(root) if _git_repo(root) else root
+
+    try:
+        provider = load_delivery_provider(
+            uri=getattr(args, "delivery_provider", None),
+            root=_config_root(root),
+        )
+    except HarnessError as exc:
+        print(f"SYNC ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    cleaned_worktrees: list[str] = []
+    with harness_lock(root):
+        state, tasks_doc, _ = load_or_init_state(root, now=now)
+        specs_map = _build_tasks_spec_map(root, state, tasks_doc)
+        task_specs = list(specs_map.values())
+
+        try:
+            transitions = delivery_core.sync_deliveries(
+                task_specs,
+                delivery_provider=provider,
+                branch_resolver=lambda spec: (
+                    (state["tasks"].get(spec.id) or {}).get("completed_worktree") or {}
+                ).get("branch")
+                or delivery_core.default_task_branch(spec.id),
+                board=None,
+            )
+        except HarnessError as exc:
+            print(f"SYNC ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        for tr in transitions:
+            tid = tr.task_id
+            ts = state["tasks"].get(tid)
+            if ts is None:
+                continue
+            if tr.pr_url:
+                ts["pr_url"] = tr.pr_url
+            if tr.pr_number is not None:
+                ts["pr_number"] = tr.pr_number
+
+            if tr.merged:
+                ts["status"] = TaskStatus.MERGED.value
+                ts["delivery_status"] = TaskStatus.MERGED.value
+                ts["merged_at"] = iso_format(now)
+                if tr.merge_commit:
+                    ts["merge_commit"] = tr.merge_commit
+
+                default_wt = str(lay.worktrees_dir / tid) if lay is not None else f"{WORKTREES_DIR_NAME}/{tid}"
+                wt_rel = (ts.get("completed_worktree") or {}).get("worktree_path") or default_wt
+                wt_dir = resolve_worktree_path(root, wt_rel)
+                if wt_dir.exists():
+                    cleanup_git_worktree(root, wt_rel)
+                    run_git(main_root, "worktree", "prune")
+                    cleaned_worktrees.append(wt_rel)
+
+                _sync_board_delivery_fields(
+                    root,
+                    tid,
+                    status=TaskStatus.MERGED.value,
+                    merge_commit=tr.merge_commit or None,
+                    pr_url=tr.pr_url or None,
+                    pr_number=tr.pr_number,
+                    delivery_status=TaskStatus.MERGED.value,
+                )
+                append_event(
+                    root,
+                    "TASK_MERGED",
+                    {
+                        "task_id": tid,
+                        "source": "sync",
+                        "merge_commit": tr.merge_commit,
+                        "pr_number": tr.pr_number,
+                        "pr_url": tr.pr_url,
+                        "unlocked_dependents": list(tr.unlocked_dependents),
+                    },
+                    now=now,
+                )
+            else:
+                ts["delivery_status"] = tr.new_status
+                if tr.new_status in (TaskStatus.PR_OPEN.value, TaskStatus.AWAITING_REVIEW.value):
+                    ts["status"] = tr.new_status
+                _sync_board_delivery_fields(
+                    root,
+                    tid,
+                    status=tr.new_status if tr.new_status in (TaskStatus.PR_OPEN.value, TaskStatus.AWAITING_REVIEW.value) else None,
+                    pr_url=tr.pr_url or None,
+                    pr_number=tr.pr_number,
+                    delivery_status=tr.new_status,
+                )
+                append_event(
+                    root,
+                    "TASK_DELIVERY_SYNCED",
+                    {
+                        "task_id": tid,
+                        "previous_status": tr.previous_status,
+                        "new_status": tr.new_status,
+                        "pr_number": tr.pr_number,
+                        "pr_url": tr.pr_url,
+                    },
+                    now=now,
+                )
+
+        if transitions:
+            persist_state(root, state, tasks_doc, now=now)
+
+        ready_wave = [t["id"] for t in compute_ready_wave(state, tasks_doc)]
+
+    report = {
+        "synced": len(transitions),
+        "merged_tasks": [tr.task_id for tr in transitions if tr.merged],
+        "unlocked_dependents": sorted({dep for tr in transitions for dep in tr.unlocked_dependents}),
+        "cleaned_worktrees": cleaned_worktrees,
+        "ready_wave": ready_wave,
+        "transitions": [tr.to_dict() for tr in transitions],
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        if not transitions:
+            print("No PR delivery state changes detected.")
+        else:
+            print(f"Synced {len(transitions)} PR delivery transition(s):")
+            for tr in transitions:
+                extra = f" (unlocked: {', '.join(tr.unlocked_dependents)})" if tr.unlocked_dependents else ""
+                print(f"  - {tr.task_id}: {tr.previous_status} -> {tr.new_status}{extra}")
+        if cleaned_worktrees:
+            print(f"Cleaned worktrees: {', '.join(cleaned_worktrees)}")
+        if ready_wave:
+            print(f"Ready wave: {', '.join(ready_wave)}")
     return 0
 
 
@@ -3514,13 +4407,21 @@ def _git_repo(path: pathlib.Path) -> bool:
     return shutil.which("git") is not None and run_git(path, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
 
 
-def committed_boundary_violations(root: pathlib.Path, exec_cwd: pathlib.Path, owned_paths: list[str]) -> list[str]:
+def committed_boundary_violations(
+    root: pathlib.Path,
+    exec_cwd: pathlib.Path,
+    owned_paths: list[str],
+    *,
+    base_ref: str | None = None,
+) -> list[str]:
     """Committed (`<merge-base>..HEAD`) files outside owned_paths; empty outside git or on the base branch itself."""
     if not _git_repo(exec_cwd):
         return []
-    protected = load_governance(root).get("protected_branch", "main")
+    protected = base_ref or load_governance(root).get("protected_branch", "main")
     if run_git(exec_cwd, "rev-parse", "--verify", "--quiet", f"refs/heads/{protected}").returncode != 0:
-        return []
+        protected = load_governance(root).get("protected_branch", "main")
+        if run_git(exec_cwd, "rev-parse", "--verify", "--quiet", f"refs/heads/{protected}").returncode != 0:
+            return []
     if run_git(exec_cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == protected:
         return []
     try:
@@ -3576,12 +4477,50 @@ def receipt_binding_problem(root: pathlib.Path, receipt: dict[str, Any], exec_cw
         head, tree = sec.head_and_tree(exec_cwd)
         if head != receipt["head_sha"] or tree != receipt["tree_sha"]:
             return "HEAD/tree moved after verify; re-run verify."
+        ci_problem = _validate_receipt_ci_evidence_dict(receipt, head)
+        if ci_problem:
+            return f"CI evidence rejected: {ci_problem}"
         if [
             p for p in sec.uncommitted_changes(exec_cwd)
             if not p.startswith(".worktrees/") and not _is_managed_dep_symlink(exec_cwd, p)
         ]:
             return "Worktree has uncommitted changes after verify; commit them and re-run verify."
     return None
+
+
+def _sync_board_delivery_fields(
+    root: pathlib.Path,
+    tid: str,
+    *,
+    status: str | None = None,
+    merge_commit: str | None = None,
+    pr_url: str | None = None,
+    pr_number: int | None = None,
+    delivery_status: str | None = None,
+) -> None:
+    """Persist delivery status and PR metadata cleanly onto the active TaskBoardProvider."""
+    target = main_checkout_root(root)
+    if not _board_active(target):
+        return
+    board = board_for(target)
+    existing = board.get_task(tid)
+    if existing is None:
+        return
+    updates: dict[str, Any] = {}
+    if status is not None:
+        updates["status"] = TaskStatus.coerce(status)
+    if merge_commit is not None:
+        updates["merge_commit"] = merge_commit
+    if pr_url is not None:
+        updates["pr_url"] = pr_url
+    if pr_number is not None:
+        updates["pr_number"] = int(pr_number)
+    if delivery_status is not None:
+        updates["delivery_status"] = delivery_status
+    if not updates:
+        return
+    with contextlib.suppress(Exception):
+        board.save_task(dataclasses.replace(existing, **updates))
 
 
 def sync_board_status(root: pathlib.Path, tid: str, status: str, merge_commit: str | None = None) -> None:
@@ -3818,7 +4757,11 @@ class StateMirroredCoordinator:
         if ts["status"] != "pending":
             raise LeaseConflictError(f"Task {task_id} cannot be claimed (state.json status: {ts['status']})")
         task = tasks_by_id[task_id]
-        unmet = [d for d in task.get("depends_on", []) if not _is_dep_satisfied(state["tasks"][d], state, tasks_doc)]
+        dep_pol = _task_dependent_policy(task, tasks_doc)
+        unmet = [
+            d for d in task.get("depends_on", [])
+            if not _is_dep_satisfied(state["tasks"][d], state, tasks_doc, dependent_policy=dep_pol)
+        ]
         if unmet:
             raise LeaseConflictError(f"Task {task_id} has unmet dependencies: {unmet}")
         task_resources = list(task.get("exclusive_resources", []))
@@ -5591,9 +6534,10 @@ def cmd_guide(args: argparse.Namespace) -> int:
     ts = state["tasks"].get(target_id, {})
     status = str(ts.get("status") or "pending")
     lease = ts.get("lease") if isinstance(ts.get("lease"), dict) else None
+    task_dep_pol = _task_dependent_policy(task, tasks_doc)
     unmet_deps = [
         dep for dep in task.get("depends_on", [])
-        if dep in state["tasks"] and not _is_dep_satisfied(state["tasks"][dep], state, tasks_doc)
+        if dep in state["tasks"] and not _is_dep_satisfied(state["tasks"][dep], state, tasks_doc, dependent_policy=task_dep_pol)
     ]
     lv = ts.get("last_verification") if isinstance(ts.get("last_verification"), dict) else None
     has_passing_verify = bool(lv and lv.get("passed") and lv.get("attempt") == ts.get("attempt", 1))
@@ -6213,12 +7157,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_reap = sub.add_parser("reap-stale", help="Reap expired heartbeat or timed-out leases and escalate")
     p_reap.add_argument("--dry-run", action="store_true")
 
-    p_ver = sub.add_parser("verify", help="Run objective verify_commands and write signed receipt")
+    p_ver = sub.add_parser("verify", help="Run objective verify_commands (and optional CI checks) and write signed receipt")
     p_ver.add_argument("task_id")
     p_ver.add_argument("--agent", required=True)
     p_ver.add_argument("--cwd", default=None)
     p_ver.add_argument("--cmd-timeout", type=int, default=300)
     p_ver.add_argument("--keep-going", action="store_true")
+    p_ver.add_argument("--mode", choices=list(ci_verify_core.VERIFICATION_MODES), default=None,
+                       help="Verification mode: local (default), ci, or hybrid")
+    p_ver.add_argument("--ci-workflow", action="append", default=[],
+                       help="CI workflow name/file to verify (repeatable, used in ci/hybrid mode)")
+    p_ver.add_argument("--ci-provider", default=None,
+                       help=f"Override CiProvider URI (default: github://; env ${ENV_CI_URI})")
+    p_ver.add_argument("--push", action="store_true",
+                       help="Push task branch before checking CI (never pushes unless explicitly requested or configured)")
 
     p_comp = sub.add_parser("complete", help="Complete task (HARD GATE: requires passing receipt)")
     p_comp.add_argument("task_id")
@@ -6272,12 +7224,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--max-iterations", type=int, default=None)
     p_add.add_argument("--dry-run", action="store_true")
 
-    p_merge = sub.add_parser("merge", help="Merge a done task branch into the protected branch (--no-ff)")
+    p_merge = sub.add_parser("merge", help="Merge a done task branch into the protected branch (--no-ff; alias for deliver --strategy local-merge)")
     p_merge.add_argument("task_id")
     p_merge.add_argument("--into", default=None)
     p_merge.add_argument("--trailer", action="append", default=[], help="Trailer line appended to the merge message")
     p_merge.add_argument("--dry-run", action="store_true")
     p_merge.add_argument("--keep-branch", action="store_true", help="Do not delete the task/<id> branch (local or remote) after merging")
+
+    p_deliver = sub.add_parser("deliver", help="Deliver a verified task branch via local-merge, pull-request, or branch-only")
+    p_deliver.add_argument("task_id")
+    p_deliver.add_argument("--strategy", choices=list(delivery_core.DELIVERY_STRATEGIES), default=None,
+                           help="Explicit delivery strategy: local-merge, pull-request, or branch-only")
+    p_deliver.add_argument("--base", default=None, help="Target base branch for PR or local merge")
+    p_deliver.add_argument("--into", default=None, help="Alias for --base (local-merge target branch)")
+    p_deliver.add_argument("--stacked", action="store_true",
+                           help="Shortcut for --dependent-policy stacked_pr (target unmerged parent branch)")
+    p_deliver.add_argument("--merge-owner", choices=list(delivery_core.MERGE_OWNERS), default=None,
+                           help="Who owns PR merging: human, harness, or auto")
+    p_deliver.add_argument("--dependent-policy", choices=list(delivery_core.DEPENDENT_POLICIES), default=None,
+                           help="Dependent task unlock policy: wait_for_merge or stacked_pr")
+    p_deliver.add_argument("--delivery-provider", default=None,
+                           help=f"Override DeliveryProvider URI (default: github://; env ${ENV_DELIVERY_URI})")
+    p_deliver.add_argument("--trailer", action="append", default=[], help="Extra trailer line appended to merge commit or PR body")
+    p_deliver.add_argument("--draft", action="store_true", default=None, help="Open pull request in draft state")
+    p_deliver.add_argument("--push", dest="push", action="store_true", default=None, help="Push branch before delivery")
+    p_deliver.add_argument("--no-push", dest="push", action="store_false", help="Skip pushing branch before delivery")
+    p_deliver.add_argument("--dry-run", action="store_true", help="Preview delivery without mutating git, PRs, or board")
+    p_deliver.add_argument("--keep-branch", action="store_true", help="Keep task/<id> branch after local-merge")
+
+    p_sync = sub.add_parser("sync", help="Synchronize open PR deliveries, transition merged PRs, unlock dependents, and clean worktrees")
+    p_sync.add_argument("--delivery-provider", default=None,
+                        help=f"Override DeliveryProvider URI (default: github://; env ${ENV_DELIVERY_URI})")
+    p_sync.add_argument("--json", action="store_true", help="Output structured JSON sync report")
 
     p_audit = sub.add_parser("audit", help="Detect work on the protected branch that bypassed the harness")
     p_audit.add_argument("--json", action="store_true")
@@ -6354,6 +7332,8 @@ def main(argv: list[str] | None = None) -> int:
         "events": cmd_events,
         "add-task": cmd_add_task,
         "merge": cmd_merge,
+        "deliver": cmd_deliver,
+        "sync": cmd_sync,
         "audit": cmd_audit,
         "guard-commit": cmd_guard_commit,
         "install-hooks": cmd_install_hooks,
