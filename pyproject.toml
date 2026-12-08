@@ -36,6 +36,11 @@ classifiers = [
   "Topic :: Software Development :: Version Control :: Git",
 ]
 
+[project.urls]
+Homepage = "https://github.com/caiocoswosk/agent-harness"
+Repository = "https://github.com/caiocoswosk/agent-harness"
+Issues = "https://github.com/caiocoswosk/agent-harness/issues"
+
 [project.scripts]
 agent-harness = "agent_harness.cli:main"
 

@@ -189,7 +189,7 @@ Inside the job, CI checks out full history (`fetch-depth: 0`), ensures the local
 
 ```bash
 # Generate .github/workflows/harness-governance.yml calling the reusable workflow:
-agent-harness bootstrap --github-repo my-org/agent-harness --harness-ref v2.0.0
+agent-harness bootstrap --github-repo caiocoswosk/agent-harness --harness-ref v2.0.0
 
 # Or generate a standalone inline workflow (when --github-repo is omitted):
 agent-harness bootstrap
@@ -211,10 +211,10 @@ permissions:
 
 jobs:
   governance:
-    uses: my-org/agent-harness/.github/workflows/governance.yml@v2.0.0
+    uses: caiocoswosk/agent-harness/.github/workflows/governance.yml@v2.0.0
     with:
       protected-branch: main
-      harness-repo: my-org/agent-harness
+      harness-repo: caiocoswosk/agent-harness
       harness-ref: v2.0.0
 ```
 
