@@ -51,6 +51,7 @@ from agent_harness.core import security as sec
 from agent_harness.core import workflow_diagram as wf_diagram_core
 from agent_harness.core import workflow_insights as wf_insights_core
 from agent_harness.core import workflows as wf_core
+from agent_harness.core import workspace as ws_core
 from agent_harness.core.glob_match import (
     atomic_write_json,
     atomic_write_text,
@@ -1246,13 +1247,25 @@ def _is_dep_satisfied(
     return bool(dep_ts.get("merged_at") or dep_ts.get("merge_commit"))
 
 
+def _overlaps_any_scoped(
+    repo: str | None,
+    paths: list[str] | tuple[str, ...],
+    existing: list[tuple[str, list[str]]],
+) -> bool:
+    for other_repo, other_paths in existing:
+        if ws_core.repo_owned_sets_overlap(repo, paths, other_repo, other_paths):
+            return True
+    return False
+
+
 def rebuild_active_locks(state: dict[str, Any]) -> dict[str, str]:
     locks: dict[str, str] = {}
     for tid, tstate in state["tasks"].items():
         lease = tstate.get("lease")
         if tstate.get("status") == "in_progress" and lease:
+            repo_prefix = f"{lease['repo']}:" if lease.get("repo") else ""
             for p in lease.get("owned_paths", []):
-                locks[p] = tid
+                locks[f"{repo_prefix}{p}"] = tid
     state["active_locks"] = locks
     return locks
 
@@ -1265,11 +1278,14 @@ def compute_ready_wave(
     dependent_policy: str | None = None,
 ) -> list[dict[str, Any]]:
     tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
-    in_progress_paths: list[str] = []
+    in_progress_scoped: list[tuple[str, list[str]]] = []
     in_progress_resources: list[str] = []
     for tid, ts in state["tasks"].items():
         if ts["status"] == "in_progress" and ts.get("lease"):
-            in_progress_paths.extend(ts["lease"].get("owned_paths", []))
+            lease_repo = ts["lease"].get("repo")
+            if lease_repo is None and tid in tasks_by_id:
+                lease_repo = tasks_by_id[tid].get("repo", "")
+            in_progress_scoped.append((str(lease_repo or ""), list(ts["lease"].get("owned_paths", []))))
             lease_res = ts["lease"].get("exclusive_resources")
             if lease_res is None and tid in tasks_by_id:
                 lease_res = tasks_by_id[tid].get("exclusive_resources", [])
@@ -1288,22 +1304,23 @@ def compute_ready_wave(
         )
         if not deps_done:
             continue
-        if owned_sets_overlap(task["owned_paths"], in_progress_paths):
+        if _overlaps_any_scoped(task.get("repo"), task["owned_paths"], in_progress_scoped):
             continue
         if runner_core.resources_overlap(task.get("exclusive_resources", []), in_progress_resources):
             continue
         candidates.append(task)
 
     selected: list[dict[str, Any]] = []
-    selected_paths: list[str] = []
+    selected_scoped: list[tuple[str, list[str]]] = []
     selected_resources: list[str] = []
     for task in candidates:
-        if owned_sets_overlap(task["owned_paths"], selected_paths):
+        task_repo = str(task.get("repo") or "")
+        if _overlaps_any_scoped(task_repo, task["owned_paths"], selected_scoped):
             continue
         if runner_core.resources_overlap(task.get("exclusive_resources", []), selected_resources):
             continue
         selected.append(task)
-        selected_paths.extend(task["owned_paths"])
+        selected_scoped.append((task_repo, list(task["owned_paths"])))
         selected_resources.extend(task.get("exclusive_resources", []))
         if max_tasks is not None and len(selected) >= max_tasks:
             break
@@ -1592,6 +1609,27 @@ def validate_plan_docs(tasks_doc: dict[str, Any], routing_doc: dict[str, Any]) -
             res_tags = t["exclusive_resources"]
             if not isinstance(res_tags, list) or any(not isinstance(r, str) or not r.strip() for r in res_tags):
                 errors.append(f"{tid}: 'exclusive_resources' must be a list of non-empty strings")
+        if "repo" in t and t["repo"] not in (None, ""):
+            if not isinstance(t["repo"], str):
+                errors.append(f"{tid}: 'repo' must be a string")
+            else:
+                try:
+                    ws_core._validate_alias(t["repo"])
+                except ws_core.WorkspaceError as exc:
+                    errors.append(f"{tid}: {exc.message}")
+        if "cross_repo_refs" in t and t["cross_repo_refs"]:
+            raw_refs = t["cross_repo_refs"]
+            if not isinstance(raw_refs, (list, tuple)):
+                errors.append(f"{tid}: 'cross_repo_refs' must be a list of '<repo>@<ref>:<path>' strings")
+            else:
+                for raw_ref in raw_refs:
+                    if not isinstance(raw_ref, str):
+                        errors.append(f"{tid}: cross_repo_ref {raw_ref!r} must be a string")
+                        continue
+                    try:
+                        ws_core.parse_cross_repo_ref(raw_ref)
+                    except ws_core.InvalidCrossRepoRefError as exc:
+                        errors.append(f"{tid}: {exc.message}")
         if not t.get("verify_commands"):
             errors.append(f"{tid}: verify_commands cannot be empty (objective verification mandatory)")
         if not t.get("dod"):
@@ -1643,7 +1681,12 @@ def validate_plan_docs(tasks_doc: dict[str, Any], routing_doc: dict[str, Any]) -
                 a, b = tids[i], tids[j]
                 if a in get_ancestors(b) or b in get_ancestors(a):
                     continue
-                overlaps = owned_sets_overlap(tasks_by_id[a]["owned_paths"], tasks_by_id[b]["owned_paths"])
+                overlaps = ws_core.repo_owned_sets_overlap(
+                    tasks_by_id[a].get("repo"),
+                    tasks_by_id[a]["owned_paths"],
+                    tasks_by_id[b].get("repo"),
+                    tasks_by_id[b]["owned_paths"],
+                )
                 if overlaps:
                     errors.append(f"Parallel tasks {a} and {b} have overlapping owned_paths: {overlaps}")
     return errors
@@ -1686,11 +1729,14 @@ def cmd_init(args: argparse.Namespace) -> int:
 def _eligible_pending_tasks(state: dict[str, Any], tasks_doc: dict[str, Any]) -> list[dict[str, Any]]:
     """Return pending tasks whose dependencies are satisfied and that do not conflict with active leases."""
     tasks_by_id = {t["id"]: t for t in tasks_doc["tasks"]}
-    in_progress_paths: list[str] = []
+    in_progress_scoped: list[tuple[str, list[str]]] = []
     in_progress_resources: list[str] = []
     for tid, ts in state["tasks"].items():
         if ts["status"] == "in_progress" and ts.get("lease"):
-            in_progress_paths.extend(ts["lease"].get("owned_paths", []))
+            lease_repo = ts["lease"].get("repo")
+            if lease_repo is None and tid in tasks_by_id:
+                lease_repo = tasks_by_id[tid].get("repo", "")
+            in_progress_scoped.append((str(lease_repo or ""), list(ts["lease"].get("owned_paths", []))))
             lease_res = ts["lease"].get("exclusive_resources")
             if lease_res is None and tid in tasks_by_id:
                 lease_res = tasks_by_id[tid].get("exclusive_resources", [])
@@ -1709,7 +1755,7 @@ def _eligible_pending_tasks(state: dict[str, Any], tasks_doc: dict[str, Any]) ->
         )
         if not deps_done:
             continue
-        if owned_sets_overlap(task["owned_paths"], in_progress_paths):
+        if _overlaps_any_scoped(task.get("repo"), task["owned_paths"], in_progress_scoped):
             continue
         if runner_core.resources_overlap(task.get("exclusive_resources", []), in_progress_resources):
             continue
@@ -1747,7 +1793,7 @@ def cmd_next(args: argparse.Namespace) -> int:
                 "fingerprint": router.session_fingerprint(session),
             }
             candidates = _eligible_pending_tasks(state, tasks_doc)
-            selected_paths: list[str] = []
+            selected_scoped: list[tuple[str, list[str]]] = []
             selected_resources: list[str] = []
             for task in candidates:
                 ts = state["tasks"][task["id"]]
@@ -1777,7 +1823,8 @@ def cmd_next(args: argparse.Namespace) -> int:
                         }
                     )
                     continue
-                if owned_sets_overlap(task["owned_paths"], selected_paths):
+                task_repo = str(task.get("repo") or "")
+                if _overlaps_any_scoped(task_repo, task["owned_paths"], selected_scoped):
                     continue
                 if runner_core.resources_overlap(task.get("exclusive_resources", []), selected_resources):
                     continue
@@ -1813,10 +1860,14 @@ def cmd_next(args: argparse.Namespace) -> int:
                     "heartbeat_ttl_sec": task["heartbeat_ttl_sec"],
                     "max_iterations": task["max_iterations"],
                 }
+                if task_repo:
+                    item["repo"] = task_repo
+                if task.get("cross_repo_refs"):
+                    item["cross_repo_refs"] = list(task["cross_repo_refs"])
                 if eco:
                     item["ecosystem"] = eco
                 output.append(item)
-                selected_paths.extend(task["owned_paths"])
+                selected_scoped.append((task_repo, list(task["owned_paths"])))
                 selected_resources.extend(task.get("exclusive_resources", []))
         else:
             wave = compute_ready_wave(state, tasks_doc, max_tasks=args.max)
@@ -1840,6 +1891,10 @@ def cmd_next(args: argparse.Namespace) -> int:
                     "heartbeat_ttl_sec": task["heartbeat_ttl_sec"],
                     "max_iterations": task["max_iterations"],
                 }
+                if task.get("repo"):
+                    item["repo"] = task["repo"]
+                if task.get("cross_repo_refs"):
+                    item["cross_repo_refs"] = list(task["cross_repo_refs"])
                 if eco:
                     item["recommended_model"] = model_for_runtime(
                         ts, eco, routing_doc=routing_doc, level=eff_lvl, cfg=cfg
@@ -1920,12 +1975,22 @@ def cmd_claim(args: argparse.Namespace) -> int:
             print(f"Task {tid} has unmet dependencies: {unmet}", file=sys.stderr)
             return 2
 
-        # Check owned_paths and exclusive_resources conflicts against all active tasks
+        # Check repo-scoped owned_paths and exclusive_resources conflicts against all active tasks
+        task_repo = str(task.get("repo") or "")
         task_resources = list(task.get("exclusive_resources", []))
         for other_id, other_ts in state["tasks"].items():
             if other_id == tid or other_ts["status"] != "in_progress" or not other_ts.get("lease"):
                 continue
-            conflicts = owned_sets_overlap(task["owned_paths"], other_ts["lease"].get("owned_paths", []))
+            other_lease = other_ts["lease"]
+            other_repo = other_lease.get("repo")
+            if other_repo is None and other_id in tasks_by_id:
+                other_repo = tasks_by_id[other_id].get("repo", "")
+            conflicts = ws_core.repo_owned_sets_overlap(
+                task_repo,
+                task["owned_paths"],
+                other_repo,
+                other_lease.get("owned_paths", []),
+            )
             if conflicts:
                 print(f"Ownership conflict between {tid} and active task {other_id}: {conflicts}", file=sys.stderr)
                 return 2
@@ -2112,6 +2177,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
             "owned_paths": list(task["owned_paths"]),
             "exclusive_resources": list(task_resources),
         }
+        if task_repo:
+            lease_doc["repo"] = task_repo
         if wt_info is not None:
             lease_doc["worktree_mode"] = wt_info.worktree_mode
             if wt_info.sparse_paths:
@@ -3237,9 +3304,13 @@ def render_plan_stub(task: dict[str, Any]) -> str:
         "",
         f"- **Kind:** `{task.get('kind', 'feature')}` · **Effort:** `{task['effort']}`",
     ]
+    if task.get("repo"):
+        lines.append(f"- **Repo:** `{task['repo']}`")
     if task.get("request"):
         lines.append(f"- **Request:** \"{task['request']}\"")
     lines.append("- **Owned Paths:** " + ", ".join(f"`{p}`" for p in task["owned_paths"]))
+    if task.get("cross_repo_refs"):
+        lines.append("- **Cross-Repo Refs:** " + ", ".join(f"`{r}`" for r in task["cross_repo_refs"]))
     lines.append("- **Verification:** " + " · ".join(f"`{c}`" for c in task["verify_commands"]))
     lines.append("- **Definition of Done:**")
     lines.extend(f"  - {d}" for d in task["dod"])
@@ -3249,6 +3320,24 @@ def render_plan_stub(task: dict[str, Any]) -> str:
 def cmd_add_task(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.root).resolve()
     now = utc_now(args.now)
+    raw_repo = getattr(args, "repo", None)
+    repo_clean = ""
+    if raw_repo is not None and str(raw_repo).strip():
+        try:
+            repo_clean = ws_core._validate_alias(str(raw_repo))
+        except ws_core.WorkspaceError as exc:
+            print(f"[ERROR] {exc.message}", file=sys.stderr)
+            return 2
+
+    validated_cross_refs: list[str] = []
+    for raw_ref in getattr(args, "cross_repo_ref", None) or []:
+        try:
+            parsed_ref = ws_core.parse_cross_repo_ref(str(raw_ref))
+        except ws_core.InvalidCrossRepoRefError as exc:
+            print(f"[ERROR] {exc.message}", file=sys.stderr)
+            return 2
+        validated_cross_refs.append(parsed_ref.raw)
+
     with harness_lock(root):
         tasks_doc, routing_doc = load_tasks_and_routing(root)
         tasks = tasks_doc.setdefault("tasks", [])
@@ -3271,6 +3360,10 @@ def cmd_add_task(args: argparse.Namespace) -> int:
         }
         if args.request:
             task["request"] = args.request
+        if repo_clean:
+            task["repo"] = repo_clean
+        if validated_cross_refs:
+            task["cross_repo_refs"] = validated_cross_refs
         task.update({
             "plan_doc": normalize_pattern(args.plan_doc),
             "depends_on": list(args.depends_on or []),
@@ -3710,6 +3803,66 @@ def cmd_merge(args: argparse.Namespace) -> int:
     return _execute_local_merge(args, include_strategy_field=False)
 
 
+def _collect_coordinated_pr_tasks(
+    task_spec: TaskSpec,
+    tasks_by_id: dict[str, TaskSpec],
+) -> list[TaskSpec]:
+    """Select sibling/connected tasks for coordinated multi-repo PR cross-linking."""
+    adj: dict[str, set[str]] = {tid: set() for tid in tasks_by_id}
+    for tid, spec in tasks_by_id.items():
+        for dep in spec.depends_on:
+            if dep in tasks_by_id:
+                adj[tid].add(dep)
+                adj[dep].add(tid)
+
+    component: set[str] = set()
+    stack = [task_spec.id]
+    while stack:
+        curr = stack.pop()
+        if curr in component:
+            continue
+        component.add(curr)
+        stack.extend(adj.get(curr, ()) - component)
+
+    selected: dict[str, TaskSpec] = {task_spec.id: task_spec}
+    for other_id, other in tasks_by_id.items():
+        if other_id == task_spec.id:
+            continue
+        other_has_pr = other.pr_number is not None or bool(other.pr_url)
+        in_comp = other_id in component
+        same_scope = (
+            (bool(task_spec.phase) and other.phase == task_spec.phase)
+            or (bool(task_spec.plan_doc) and other.plan_doc == task_spec.plan_doc)
+        )
+        if in_comp and (bool(task_spec.repo) or bool(other.repo) or other_has_pr):
+            selected[other_id] = other
+        elif bool(task_spec.repo) and bool(other.repo) and same_scope and (other_has_pr or other.repo != task_spec.repo):
+            selected[other_id] = other
+        elif other_has_pr and bool(other.repo) and same_scope:
+            selected[other_id] = other
+
+    if len(selected) < 2:
+        return []
+    has_repo = any(bool(s.repo) for s in selected.values())
+    has_sibling_pr = any(
+        (s.id != task_spec.id) and (s.pr_number is not None or bool(s.pr_url))
+        for s in selected.values()
+    )
+    if not (has_repo or has_sibling_pr):
+        return []
+    return list(selected.values())
+
+
+def _inject_coordinated_pr_block(base_body: str, coord_block: str, *, stealth: bool) -> str:
+    block = coord_block.strip()
+    if not block:
+        return base_body
+    if not stealth and "\n\n---\n\n" in base_body:
+        head, tail = base_body.rsplit("\n\n---\n\n", 1)
+        return f"{head}\n\n{block}\n\n---\n\n{tail}"
+    return f"{base_body}\n\n{block}".strip()
+
+
 def cmd_deliver(args: argparse.Namespace) -> int:
     """Deliver a verified task branch using an explicit strategy (`local-merge`, `pull-request`, `branch-only`)."""
     root = pathlib.Path(args.root).resolve()
@@ -3880,6 +4033,50 @@ def cmd_deliver(args: argparse.Namespace) -> int:
         if "hmac_sha256" not in receipt_for_pr and receipt.get("hmac"):
             receipt_for_pr["hmac_sha256"] = receipt["hmac"]
 
+        ci_ev_for_pr = receipt.get("ci_evidence") if isinstance(receipt.get("ci_evidence"), dict) else None
+        extra_trailers = list(getattr(args, "trailer", None) or [])
+        coordinated_meta: dict[str, Any] | None = None
+        pr_body_override: str | None = None
+
+        if policy.strategy == "pull-request":
+            coord_tasks = _collect_coordinated_pr_tasks(task_spec, tasks_by_id_specs)
+            if coord_tasks:
+                try:
+                    coord_data = ws_core.build_coordinated_pr_links(coord_tasks, stealth=policy.stealth)
+                    coord_block = coord_data.get("pr_blocks", {}).get(tid, "").strip()
+                    if coord_block:
+                        resolved_base, is_stacked = delivery_core.resolve_delivery_base_branch(
+                            task_spec,
+                            default_base=policy.base_branch,
+                            explicit_base=explicit_base,
+                            dependent_policy=policy.dependent_policy,
+                            tasks_by_id=tasks_by_id_specs,
+                        )
+                        base_pr_body = delivery_core.render_pr_body(
+                            task_spec,
+                            summary=str(ts.get("summary") or ""),
+                            receipt=receipt_for_pr,
+                            ci_evidence=ci_ev_for_pr,
+                            base_branch=resolved_base,
+                            stacked=is_stacked,
+                            stealth=policy.stealth,
+                            extra_trailers=extra_trailers,
+                        )
+                        pr_body_override = _inject_coordinated_pr_block(
+                            base_pr_body,
+                            coord_block,
+                            stealth=policy.stealth,
+                        )
+                        coordinated_meta = {
+                            "stealth": coord_data["stealth"],
+                            "merge_order": coord_data["merge_order"],
+                            "merge_waves": coord_data["merge_waves"],
+                            "ordered_prs": coord_data["ordered_prs"],
+                        }
+                except ws_core.WorkspaceError:
+                    coordinated_meta = None
+                    pr_body_override = None
+
         try:
             result = delivery_core.deliver_task(
                 task_spec,
@@ -3888,11 +4085,12 @@ def cmd_deliver(args: argparse.Namespace) -> int:
                 repo_root=main_root,
                 delivery_provider=provider,
                 receipt=receipt_for_pr,
-                ci_evidence=receipt.get("ci_evidence") if isinstance(receipt.get("ci_evidence"), dict) else None,
+                ci_evidence=ci_ev_for_pr,
                 summary=str(ts.get("summary") or ""),
+                body=pr_body_override,
                 tasks_by_id=tasks_by_id_specs,
                 explicit_base=explicit_base,
-                extra_trailers=list(getattr(args, "trailer", None) or []),
+                extra_trailers=extra_trailers,
                 dry_run=bool(getattr(args, "dry_run", False)),
             )
         except (delivery_core.DeliveryError, HarnessError) as exc:
@@ -3903,6 +4101,8 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             out_dry = result.to_dict()
             out_dry["dry_run"] = True
             out_dry["policy"] = policy.to_dict()
+            if coordinated_meta is not None:
+                out_dry["coordinated_prs"] = coordinated_meta
             print(json.dumps(out_dry, indent=2, ensure_ascii=False))
             return 0
 
@@ -3993,6 +4193,8 @@ def cmd_deliver(args: argparse.Namespace) -> int:
     out_payload["delivered"] = True
     out_payload["status"] = new_status
     out_payload["policy"] = policy.to_dict()
+    if coordinated_meta is not None:
+        out_payload["coordinated_prs"] = coordinated_meta
     print(json.dumps(out_payload, indent=2, ensure_ascii=False))
     return 0
 
@@ -4764,11 +4966,21 @@ class StateMirroredCoordinator:
         ]
         if unmet:
             raise LeaseConflictError(f"Task {task_id} has unmet dependencies: {unmet}")
+        task_repo = str(task.get("repo") or "")
         task_resources = list(task.get("exclusive_resources", []))
         for other_id, other_ts in state["tasks"].items():
             if other_id == task_id or other_ts["status"] != "in_progress" or not other_ts.get("lease"):
                 continue
-            conflicts = owned_sets_overlap(task["owned_paths"], other_ts["lease"].get("owned_paths", []))
+            other_lease = other_ts["lease"]
+            other_repo = other_lease.get("repo")
+            if other_repo is None and other_id in tasks_by_id:
+                other_repo = tasks_by_id[other_id].get("repo", "")
+            conflicts = ws_core.repo_owned_sets_overlap(
+                task_repo,
+                task["owned_paths"],
+                other_repo,
+                other_lease.get("owned_paths", []),
+            )
             if conflicts:
                 raise LeaseConflictError(f"Ownership conflict between {task_id} and active task {other_id}: {conflicts}")
             other_res = other_ts["lease"].get("exclusive_resources")
@@ -4813,6 +5025,7 @@ class StateMirroredCoordinator:
                 "owned_paths": list(task["owned_paths"]),
                 "exclusive_resources": list(task.get("exclusive_resources", [])),
                 "source": "runner",
+                **({"repo": task["repo"]} if task.get("repo") else {}),
             }
             self._claims[task_id] = ts["lease"]["claimed_at"]
             persist_state(self._root, state, tasks_doc, now=now)
@@ -5266,6 +5479,251 @@ def cmd_deps(args: argparse.Namespace) -> int:
     if args.deps_command == "gc":
         return cmd_deps_gc(args)
     print(f"Unknown deps subcommand: {args.deps_command}", file=sys.stderr)
+    return 1
+
+
+def _resolve_workspace_for_cli(args: argparse.Namespace) -> ws_core.WorkspaceConfig:
+    explicit = getattr(args, "workspace", None)
+    if explicit is not None and str(explicit).strip():
+        return ws_core.load_workspace(str(explicit).strip())
+    probe = pathlib.Path(args.root).resolve() if getattr(args, "root", None) else pathlib.Path.cwd().resolve()
+    ws = ws_core.discover_workspace(probe)
+    if ws is None:
+        raise ws_core.WorkspaceError(
+            "WORKSPACE_NOT_FOUND",
+            f"No multi-repo workspace discovered from {probe}. "
+            "Pass --workspace <name|path> or run from inside a workspace directory.",
+        )
+    return ws
+
+
+def _workspace_error_exit_code(exc: ws_core.WorkspaceError) -> int:
+    if isinstance(exc, ws_core.InvalidCrossRepoRefError):
+        return 2
+    if exc.code in {
+        "INVALID_WORKSPACE_NAME",
+        "INVALID_WORKSPACE_MODE",
+        "INVALID_WORKSPACE_CONFIG",
+        "INVALID_REPO_ALIAS",
+        "WORKSPACE_DIR_REQUIRED",
+        "WORKSPACE_IS_GIT_REPO",
+        "NOT_A_GIT_REPO",
+        "DEPENDENCY_CYCLE",
+    }:
+        return 2
+    return 1
+
+
+def cmd_workspace_create(args: argparse.Namespace) -> int:
+    if args.virtual and args.dir:
+        print("[ERROR] Cannot pass both --virtual and --dir to 'workspace create'.", file=sys.stderr)
+        return 2
+
+    cwd = pathlib.Path.cwd().resolve()
+    ws_dir: pathlib.Path | None = None
+    if not args.virtual:
+        if args.dir:
+            raw_dir = pathlib.Path(args.dir).expanduser()
+            ws_dir = raw_dir.resolve() if raw_dir.is_absolute() else (cwd / raw_dir).resolve()
+        else:
+            ws_dir = pathlib.Path(args.root).resolve() if args.root else cwd
+
+    parsed_repos: list[tuple[str, pathlib.Path | str]] = []
+    for raw_spec in args.repo or []:
+        if "=" not in raw_spec:
+            print(
+                f"[ERROR] Invalid --repo value {raw_spec!r}: expected <alias>=<path>.",
+                file=sys.stderr,
+            )
+            return 2
+        alias_part, path_part = raw_spec.split("=", 1)
+        alias_clean = alias_part.strip()
+        path_clean = path_part.strip()
+        if not alias_clean or not path_clean:
+            print(
+                f"[ERROR] Invalid --repo value {raw_spec!r}: both alias and path must be non-empty.",
+                file=sys.stderr,
+            )
+            return 2
+        candidate_path = pathlib.Path(path_clean).expanduser()
+        if candidate_path.is_absolute():
+            resolved_repo: pathlib.Path | str = candidate_path.resolve()
+        elif args.virtual:
+            resolved_repo = (cwd / candidate_path).resolve()
+        elif (cwd / candidate_path).exists():
+            resolved_repo = (cwd / candidate_path).resolve()
+        else:
+            resolved_repo = path_clean
+        parsed_repos.append((alias_clean, resolved_repo))
+
+    docs_dir_arg: pathlib.Path | None = None
+    if args.docs_dir:
+        raw_docs = pathlib.Path(args.docs_dir).expanduser()
+        docs_dir_arg = raw_docs.resolve() if raw_docs.is_absolute() else (cwd / raw_docs).resolve()
+
+    try:
+        ws = ws_core.create_workspace(
+            args.name,
+            workspace_dir=ws_dir,
+            virtual=bool(args.virtual),
+            repos=parsed_repos,
+            docs_dir=docs_dir_arg,
+        )
+    except ws_core.WorkspaceError as exc:
+        print(f"workspace create error: {exc}", file=sys.stderr)
+        return _workspace_error_exit_code(exc)
+
+    payload = {"created": True, **ws.to_dict()}
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(f"Created {ws.mode} workspace '{ws.name}' (zero extra Git repo):")
+        print(f"  Config: {ws.config_path}")
+        print(f"  Docs:   {ws.docs_dir}")
+        print(f"  Repos:  {len(ws.repos)}")
+        for alias, repo in ws.repos.items():
+            print(f"    - {alias}: {repo.path} (branch={repo.default_branch}, profile={repo.storage_profile})")
+    return 0
+
+
+def cmd_workspace_attach(args: argparse.Namespace) -> int:
+    cwd = pathlib.Path.cwd().resolve()
+    try:
+        ws = _resolve_workspace_for_cli(args)
+        candidate = pathlib.Path(args.path).expanduser()
+        if candidate.is_absolute():
+            repo_target: pathlib.Path | str = candidate.resolve()
+        elif (cwd / candidate).exists():
+            repo_target = (cwd / candidate).resolve()
+        else:
+            repo_target = args.path
+        updated = ws_core.attach_repo(
+            ws,
+            args.alias,
+            repo_target,
+            default_branch=args.branch,
+            storage_profile=args.profile,
+        )
+    except ws_core.WorkspaceError as exc:
+        print(f"workspace attach error: {exc}", file=sys.stderr)
+        return _workspace_error_exit_code(exc)
+
+    repo_entry = updated.get_repo(args.alias)
+    payload = {
+        "attached": True,
+        "repo": repo_entry.to_dict(),
+        "workspace": updated.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Attached repository '{repo_entry.alias}' ({repo_entry.path}) to workspace '{updated.name}' "
+            f"[branch={repo_entry.default_branch}, profile={repo_entry.storage_profile}]."
+        )
+    return 0
+
+
+def cmd_workspace_status(args: argparse.Namespace) -> int:
+    try:
+        ws = _resolve_workspace_for_cli(args)
+        report = ws_core.workspace_status(ws)
+    except ws_core.WorkspaceError as exc:
+        print(f"workspace status error: {exc}", file=sys.stderr)
+        return _workspace_error_exit_code(exc)
+
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(f"Workspace '{report['name']}' ({report['mode']}) — {report['workspace_root']}")
+        print(
+            f"  Repos: {report['repo_count']} total | "
+            f"{report['clean_repos']} clean | {report['dirty_repos']} dirty | {report['missing_repos']} missing"
+        )
+        for alias, info in report["repos"].items():
+            if not info["exists"] or not info["is_git_repo"]:
+                state_lbl = "MISSING" if not info["exists"] else "NOT_GIT"
+                print(f"  - {alias}: [{state_lbl}] {info['path']}")
+                continue
+            clean_lbl = "clean" if info["clean"] else f"dirty ({len(info['dirty_files'])})"
+            sha_short = info["head_sha"][:10] if info["head_sha"] else "unborn"
+            lag_lbl = f" behind_origin={info['behind_count']}" if info["behind_origin"] else ""
+            print(
+                f"  - {alias}: {info['branch']}@{sha_short} [{clean_lbl}] "
+                f"profile={info['storage_profile']}{lag_lbl}"
+            )
+    return 0
+
+
+def cmd_workspace_audit(args: argparse.Namespace) -> int:
+    try:
+        ws = _resolve_workspace_for_cli(args)
+        report = ws_core.workspace_audit(ws)
+    except ws_core.WorkspaceError as exc:
+        print(f"workspace audit error: {exc}", file=sys.stderr)
+        return _workspace_error_exit_code(exc)
+
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        verdict = "PASS" if report["ok"] else "FAIL"
+        print(
+            f"Workspace audit [{verdict}]: '{report['workspace_name']}' ({report['mode']}) — "
+            f"errors={report['errors_count']}, warnings={report['warnings_count']}, drift={report['drift_count']}"
+        )
+        for finding in report["findings"]:
+            sev = str(finding.get("severity", "info")).upper()
+            print(f"  [{sev}] {finding['code']}: {finding['message']}")
+    return 0 if report["ok"] else 1
+
+
+def cmd_workspace(args: argparse.Namespace) -> int:
+    if args.workspace_command == "create":
+        return cmd_workspace_create(args)
+    if args.workspace_command == "attach":
+        return cmd_workspace_attach(args)
+    if args.workspace_command == "status":
+        return cmd_workspace_status(args)
+    if args.workspace_command == "audit":
+        return cmd_workspace_audit(args)
+    print(f"Unknown workspace subcommand: {args.workspace_command}", file=sys.stderr)
+    return 1
+
+
+def cmd_ref_resolve(args: argparse.Namespace) -> int:
+    try:
+        ref_obj = ws_core.parse_cross_repo_ref(args.ref)
+        ws = _resolve_workspace_for_cli(args)
+        explicit_state = getattr(args, "state_dir", None) or os.environ.get(STATE_DIR_ENV) or None
+        resolved = ws_core.resolve_cross_repo_ref(
+            ws,
+            ref_obj,
+            state_dir=explicit_state,
+            materialize=bool(args.materialize),
+        )
+    except ws_core.WorkspaceError as exc:
+        print(f"ref resolve error: {exc}", file=sys.stderr)
+        return _workspace_error_exit_code(exc)
+
+    if args.json:
+        print(json.dumps(resolved.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(f"Ref: {resolved.ref.raw}")
+        print(f"SHA: {resolved.resolved_sha} (from={resolved.resolved_from}, checked_out={resolved.checked_out_branch})")
+        print(f"SHA256: {resolved.content_sha256}")
+        if resolved.snapshot_path is not None:
+            print(f"Snapshot: {resolved.snapshot_path}")
+        for warning in resolved.warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        print("---")
+        print(resolved.content, end="" if resolved.content.endswith("\n") else "\n")
+    return 0
+
+
+def cmd_ref(args: argparse.Namespace) -> int:
+    if args.ref_command == "resolve":
+        return cmd_ref_resolve(args)
+    print(f"Unknown ref subcommand: {args.ref_command}", file=sys.stderr)
     return 1
 
 
@@ -7112,6 +7570,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_deps_gc.add_argument("--dry-run", action="store_true", help="Preview snapshots to remove without deleting them")
     p_deps_gc.add_argument("--json", action="store_true", help="Output structured JSON report")
 
+    p_ws = sub.add_parser("workspace", help="Manage multi-repo workspaces without creating an extra Git repository")
+    ws_sub = p_ws.add_subparsers(dest="workspace_command", required=True)
+
+    p_ws_create = ws_sub.add_parser("create", help="Create a parent-folder or virtual multi-repo workspace (zero extra Git repo)")
+    p_ws_create.add_argument("name", help="Workspace display name")
+    p_ws_create.add_argument("--dir", default=None, help="Parent folder directory (must not be a Git repo)")
+    p_ws_create.add_argument("--virtual", action="store_true", help="Create a virtual workspace under XDG data/config dirs")
+    p_ws_create.add_argument("--repo", action="append", default=[], help="Attach initial repository as <alias>=<path> (repeatable)")
+    p_ws_create.add_argument("--docs-dir", default=None, help="Custom shared documentation directory")
+    p_ws_create.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_ws_attach = ws_sub.add_parser("attach", help="Attach or update a Git repository alias inside a workspace")
+    p_ws_attach.add_argument("alias", help="Repository alias (e.g. bff-api, web-frontend)")
+    p_ws_attach.add_argument("path", help="Path to an existing Git repository")
+    p_ws_attach.add_argument("--workspace", default=None, help="Workspace name or path (default: auto-discover from cwd/--root)")
+    p_ws_attach.add_argument("--branch", default=None, help="Override detected default branch")
+    p_ws_attach.add_argument("--profile", choices=list(layout_core.STORAGE_PROFILES), default=None,
+                             help="Override detected storage profile")
+    p_ws_attach.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_ws_status = ws_sub.add_parser("status", help="Inspect per-repo branch, clean/dirty state, HEAD SHA, and storage profile")
+    p_ws_status.add_argument("--workspace", default=None, help="Workspace name or path (default: auto-discover from cwd/--root)")
+    p_ws_status.add_argument("--json", action="store_true", help="Output structured JSON status")
+
+    p_ws_audit = ws_sub.add_parser("audit", help="Run consolidated multi-repo workspace audit (zero extra Git repo, repo health, drift)")
+    p_ws_audit.add_argument("--workspace", default=None, help="Workspace name or path (default: auto-discover from cwd/--root)")
+    p_ws_audit.add_argument("--json", action="store_true", help="Output structured JSON audit report")
+
+    p_ref = sub.add_parser("ref", help="Resolve strictly versioned cross-repo file references (<repo>@<ref>:<path>)")
+    ref_sub = p_ref.add_subparsers(dest="ref_command", required=True)
+    p_ref_resolve = ref_sub.add_parser(
+        "resolve",
+        help="Resolve <repo>@<ref>:<path> via git show (immune to checked-out branch) with optional read-only snapshot",
+    )
+    p_ref_resolve.add_argument("ref", help="Strictly versioned reference formatted as <repo>@<ref>:<path>")
+    p_ref_resolve.add_argument("--workspace", default=None, help="Workspace name or path (default: auto-discover from cwd/--root)")
+    p_ref_resolve.add_argument("--materialize", action="store_true", help="Materialize read-only (0444) snapshot under <state_dir>/cross-refs/")
+    p_ref_resolve.add_argument("--json", action="store_true", help="Output structured JSON resolution payload")
+
     p_rh = sub.add_parser("install-runtime-hooks", help="Idempotently install Claude Code and Antigravity SessionStart hooks")
     p_rh.add_argument("--global", dest="global_install", action="store_true",
                       help="Install into user-level global runtime configs (~/.claude/settings.json, ~/.gemini/antigravity/hooks.json)")
@@ -7219,6 +7716,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--kind", choices=list(TASK_KINDS), default="feature")
     p_add.add_argument("--request", default=None, help="User request (verbatim, short) for traceability")
     p_add.add_argument("--readonly", action="append", default=[])
+    p_add.add_argument("--repo", default=None, help="Target repository alias for multi-repo workspaces (scopes owned_paths to (repo, path))")
+    p_add.add_argument("--cross-repo-ref", action="append", default=[],
+                       help="Strictly versioned cross-repo reference <repo>@<ref>:<path> (repeatable)")
     p_add.add_argument("--exclusive-resource", action="append", default=[], help="Exclusive resource tag (repeatable)")
     p_add.add_argument("--timeout-sec", type=int, default=None)
     p_add.add_argument("--max-iterations", type=int, default=None)
@@ -7313,6 +7813,8 @@ def main(argv: list[str] | None = None) -> int:
         "storage": cmd_storage,
         "worktree": cmd_worktree,
         "deps": cmd_deps,
+        "workspace": cmd_workspace,
+        "ref": cmd_ref,
         "install-runtime-hooks": cmd_install_runtime_hooks,
         "hook": cmd_hook,
         "protocol": cmd_protocol,
