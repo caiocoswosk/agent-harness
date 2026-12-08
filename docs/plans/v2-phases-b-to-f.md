@@ -312,3 +312,14 @@
    - Complete `docs/guides/runtimes/claude-code.md`, `docs/guides/runtimes/antigravity.md`, `docs/guides/runtimes/headless-and-custom.md`.
    - Complete `docs/reference/troubleshooting.md`, update `docs/reference/cli-reference.md`, `docs/reference/schemas.md` (including `runtime-menu.json` and `workspace.json`), `docs/README.md` (linking ALL completed guides, architecture docs, runtime guides, references, and ADRs 0001–0005), and `README.md`.
    - Ensure `tests/test_docs_sync.py` and the full test suite pass 100%!
+
+## Task `V2-19` — Update GitHub repository owner URLs to caiocoswosk/agent-harness
+
+- **Kind:** `chore` · **Effort:** `low`
+- **Request:** "Replace <OWNER>/agent-harness and my-org/agent-harness placeholders with caiocoswosk/agent-harness in README, docs, bootstrap default, and pyproject URLs"
+- **Owned Paths:** `README.md`, `docs/guides/pr-and-ci-verification.md`, `src/agent_harness/bootstrap.py`, `pyproject.toml`
+- **Verification:** `PYTHONPATH="$(pwd)/src" python3 -m unittest tests/test_docs_sync.py tests/test_bootstrap_and_standalone.py -v`
+- **Definition of Done:**
+  - README.md install URLs use https://github.com/caiocoswosk/agent-harness.git
+  - docs/guides/pr-and-ci-verification.md reusable workflow examples use caiocoswosk/agent-harness
+  - src/agent_harness/bootstrap.py defaults GITHUB_REPO to caiocoswosk/agent-harness and pyproject.toml lists [project.urls]
