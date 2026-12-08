@@ -1,27 +1,22 @@
-# agent-harness
+# agent-harness v2.0.0
 
-A **universal, vendor-neutral, zero-dependency** orchestration, Git worktree isolation, 2D capability routing, and governance harness for AI coding agents.
+A **universal, vendor-neutral, zero-dependency** orchestration, declarative workflow, Git worktree isolation, 2D capability routing, multi-repo coordination, and Git governance harness for AI coding agents.
 
-Works with **Claude Code**, **Antigravity**, **Codex**, **OpenCode**, **Aider**, **Cursor**, **Goose**, or any custom headless/native agent runtime — using only **Python 3.10+ stdlib** and **Git**.
+Works with **Claude Code**, **Antigravity**, **Codex**, **OpenCode**, **Aider**, **Cursor**, **Goose**, or any custom headless/native agent runtime — using only **Python 3.10+ stdlib** and **Git** (`dependencies = []`).
 
 ---
 
-## Why agent-harness?
+## Why `agent-harness`?
 
-When multiple AI agents work on the same codebase, three failure modes show up immediately:
-1. **File collisions** between parallel agents editing overlapping paths.
-2. **"Trust me, tests pass"** prose claims without verifiable execution proof.
-3. **Unreviewed direct commits** to `main` that bypass task ownership, verification, or audit trails.
+When AI coding agents collaborate on a real repository, deterministic engineering guarantees matter more than prompt reminders:
 
-`agent-harness` enforces objective engineering invariants across any repository:
-
-- **Strict Orchestrator / Worker separation:** the orchestrator registers tasks, dispatches conflict-free parallel waves, and merges; each worker runs in an isolated `.worktrees/<ID>` branch (`task/<id>`).
-- **Exact Glob Ownership & Exclusive Resources:** AST-level glob overlap detection (`core/glob_match.py`) prevents parallel tasks from touching overlapping files or shared resources (e.g., `db-local`).
-- **Cryptographic Verification Receipts:** `verify` locks execution CWD to the assigned worktree, checks committed and uncommitted ownership boundaries, and writes an HMAC-SHA256 receipt bound to both `head_sha` and `tree_sha`.
-- **Single-Commit Atomic Merges & Zero-DB State:** `merge` folds `docs/tasks/<ID>.md` (`status: merged`) into a single `--no-ff` commit with Git trailers (`Harness-Task`, `Harness-Verified-Tree`, `Harness-Receipt-HMAC`). Runtime state lives outside the working tree in `<git-common-dir>/harness/`, and a fresh `git clone` reconstructs full task state directly from `docs/tasks/*.md` and Git trailers.
-- **2D Capability × Effort Gate (`L1`–`L5`):** tasks declare semantic complexity (`L1`–`L5`), never hardcoded vendor SKUs. Evaluates live sessions (`--session <model>:<effort>` or Antigravity transcript auto-discovery), blocks underprovisioned or over-ceiling claims, issues signed short-lived `DispatchGrant`s, and applies 3-stage cognitive escalation on retries.
-- **Pluggable Providers (`PluginRegistry`):** swap task boards (`markdown://docs/tasks`) and lease coordinators (`git://origin`) via CLI flags, env vars, `.harness/local.json`, or `plugin://module:Class` URIs.
-- **Fast Worktrees:** automatically symlinks `node_modules` and `.venv` into task worktrees when dependency manifests/lockfiles are unowned.
+1. **Zero File Collisions:** Exact AST-level glob overlap detection (`core/glob_match.py`) and exclusive-resource locks prevent parallel workers from colliding, while every task executes inside an isolated `.worktrees/<ID>` branch (`task/<id>`).
+2. **Cryptographic Verification Receipts (No "Trust Me, Tests Pass"):** `verify` locks CWD to the assigned worktree, checks committed and uncommitted `owned_paths`, runs objective `verify_commands` (plus optional SHA-bound external CI checks in `ci`/`hybrid` mode), and signs an HMAC-SHA256 receipt bound to `head_sha` and `tree_sha`.
+3. **5 Storage Profiles & Zero-Footprint Stealth Mode:** Choose `in-repo-tracked`, `in-repo-hidden`, `in-repo-untracked`, `external-docs`, or `external-home` (zero repo files, `.git/info/exclude`, XDG `projects.json`, `external-ledger`/`git-notes`, and global runtime hooks) — reversible via `storage migrate`.
+4. **Declarative Mutable Workflows (`workflow` / `item` / `guide`):** Define versioned DAG lifecycles with `file://`, `mcp://`, and `url://` artifact gates, scope guards, live Mermaid `WORKFLOW.md` diagrams, and lossless `reclassify` / `migrate`.
+5. **100% Vendor-Agnostic 2D Capability Routing (`L1`–`L5`):** Zero hardcoded commercial model tables. Runtimes advertise live selectors via the Runtime Capability Handshake (`session register-menu`), enforced with budget profiles (`budget` | `balanced` | `quality`), short-lived signed `DispatchGrant`s, 3-stage cognitive escalation, and read-only `session model-insights`.
+6. **Explicit PR Delivery, Large-Repo Scaling & Multi-Repo Workspaces:** Deliver via `local-merge`, `pull-request` (including `stacked_pr` and `sync`), or `branch-only`; scale monorepos with adaptive sparse worktrees and lockfile-hash dependency snapshots; coordinate sibling or scattered repositories with zero extra Git repo and strictly versioned `<repo>@<ref>:<path>` refs.
+7. **Pluggable Providers & Standardized Conformance (`C1`–`C6`):** Swap `TaskBoardProvider`, `LeaseCoordinator`, `DeliveryProvider`, and `CiProvider` via `plugin://module:Class`, and grade any AI runtime objectively with `agent-harness conformance`.
 
 ---
 
@@ -44,143 +39,97 @@ Verify installation:
 
 ```bash
 agent-harness --version
+# agent-harness 2.0.0
 ```
 
 ---
 
 ## Quickstart (Any Git Repository)
 
-Inside any existing or new Git repository:
-
 ```bash
 cd /path/to/your-project
-agent-harness bootstrap --preset auto --runtimes all --commit
-```
 
-> Using `--commit` commits the scaffolded files once and tags `harness-baseline` as `audit_since` so `agent-harness audit` is immediately clean on local checkouts, fresh clones, and CI. Omit `--commit` if you prefer to review and commit the generated files manually.
+# 1. Read-only inspection (stacks, CI, hooks, existing AGENTS.md, profile recommendation)
+agent-harness inspect
 
-`bootstrap` auto-detects your stack (`node`, `python`, `go`, `rust`, or `generic`) and scaffolds only lightweight, project-specific files (never overwriting existing files unless `--force` is passed):
+# 2. Guided two-phase setup (or one-shot bootstrap --preset auto --runtimes all --commit)
+agent-harness setup
 
-- `.harness/governance.json` — protected branch, stack-specific `guarded_paths`, `audit_since` anchored at current `HEAD`
-- `.githooks/pre-commit` — blocks direct guarded commits on the protected branch (and sets `git config core.hooksPath .githooks`)
-- `AGENTS.md` — vendor-neutral agent instructions
-- `CLAUDE.md`, `.claude/` — Claude Code agents, slash commands, and hooks (`agent-harness hook ...`)
-- `.agents/` — Antigravity hooks and skills (`harness-orchestrator`, `harness-worker`)
-- `.github/workflows/harness-governance.yml` — CI plan validation and stateless branch audit
-- `docs/tasks/`, `docs/plans/`, and `.gitignore` entries for `.worktrees/` and `.harness/local.json`
+# 3. Optional: Register live runtime selectors (Runtime Capability Handshake)
+agent-harness session register-menu --runtime claude_code \
+  --session-model balanced-coder --session-class standard --session-effort medium \
+  --can-override-effort \
+  --selector fast:economy:low --selector balanced:standard --selector deep:frontier:high
 
-Commit the bootstrapped config once (with `HARNESS_ALLOW_DIRECT_COMMIT=1` on an already-initialized repo if needed), then start registering and executing tasks:
-
-```bash
-# 1. Register a task (Orchestrator)
+# 4. Register a task (Orchestrator)
 agent-harness add-task \
   --title "Add healthcheck endpoint" \
   --plan-doc docs/plans/healthcheck.md \
   --owned "src/health/**" \
-  --verify "pytest tests/test_health.py" \
+  --verify "python3 -m unittest tests/test_health.py" \
   --dod "GET /health returns 200 JSON"
 
-# 2. Compute next conflict-free parallel wave
+# 5. Compute conflict-free parallel wave & render worker brief
 agent-harness next --runtime claude_code --json
-
-# 3. Render self-contained worker brief
 agent-harness dispatch-prompt T01 --runtime claude_code
 
-# 4. Worker lifecycle (inside isolated .worktrees/T01)
+# 6. Worker lifecycle (inside isolated .worktrees/T01)
 agent-harness claim T01 --agent claude-t01-att1 --runtime claude_code
 agent-harness heartbeat T01 --agent claude-t01-att1 --iteration --note "Implemented route"
 agent-harness verify T01 --agent claude-t01-att1
 agent-harness complete T01 --agent claude-t01-att1 --summary "Added /health with tests"
 
-# 5. Orchestrator atomic merge & audit
-agent-harness merge T01
+# 7. Orchestrator delivery & stateless audit
+agent-harness deliver T01 --strategy local-merge   # or --strategy pull-request
 agent-harness audit
 ```
 
 ---
 
-## GitHub Actions Reusable Workflow
+## Documentation Index
 
-Any project using `agent-harness` can enable stateless CI governance in ~10 lines:
+Browse the complete [v2.0 Documentation Hub](./docs/README.md):
 
-```yaml
-name: harness-governance
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
-
-jobs:
-  governance:
-    uses: <OWNER>/agent-harness/.github/workflows/governance.yml@v1
-    with:
-      protected-branch: main
-      harness-repo: <OWNER>/agent-harness
-      harness-ref: v1
-```
-
-Or generate this automatically via:
-
-```bash
-agent-harness bootstrap --github-repo <OWNER>/agent-harness --harness-ref v1
-```
+| Section | Key Documents |
+| :--- | :--- |
+| **Getting Started** | [5-Minute Quickstart](./docs/getting-started/quickstart.md) · [How It Works](./docs/getting-started/how-it-works.md) · [Core Concepts](./docs/getting-started/concepts.md) |
+| **Guides** | [Greenfield & Brownfield Setup](./docs/guides/setup-greenfield-brownfield.md) · [Storage & Stealth Mode](./docs/guides/storage-and-stealth-mode.md) · [Custom Workflows](./docs/guides/custom-workflows.md) · [PR & CI Verification](./docs/guides/pr-and-ci-verification.md) · [Large Repositories](./docs/guides/large-repositories.md) · [Multi-Repo Workspaces](./docs/guides/multi-repo-workspaces.md) |
+| **Runtimes** | [Claude Code](./docs/guides/runtimes/claude-code.md) · [Antigravity](./docs/guides/runtimes/antigravity.md) · [Headless & Custom CLIs](./docs/guides/runtimes/headless-and-custom.md) |
+| **Architecture** | [Overview](./docs/architecture/overview.md) · [Security Model](./docs/architecture/security-model.md) · [Capability Routing](./docs/architecture/capability-routing.md) · [Provider Plugins](./docs/architecture/provider-plugins.md) · [Conformance Testing](./docs/architecture/conformance-testing.md) |
+| **Reference** | [CLI Reference](./docs/reference/cli-reference.md) · [Schemas](./docs/reference/schemas.md) · [Troubleshooting](./docs/reference/troubleshooting.md) · [Normative PROTOCOL.md](./docs/PROTOCOL.md) |
+| **ADRs** | [0001 Zero-DB State](./docs/adr/0001-zero-db-git-native-state.md) · [0002 Mutable Workflows](./docs/adr/0002-declarative-mutable-workflows.md) · [0003 Stealth Storage](./docs/adr/0003-stealth-and-untracked-storage-profiles.md) · [0004 Sparse Worktrees](./docs/adr/0004-adaptive-sparse-worktree-and-dep-snapshots.md) · [0005 Multi-Repo](./docs/adr/0005-multi-repo-without-control-plane-repo.md) |
 
 ---
 
-## Key Commands
+## Key Command Groups
 
 | Command | Role | Purpose |
 | :--- | :--- | :--- |
-| `agent-harness bootstrap` | Setup | Scaffold governance, hooks, runtime adapters, and CI |
-| `agent-harness add-task` | Orchestrator | Register a task in `docs/tasks/<ID>.md` |
-| `agent-harness validate-plan` | Any / CI | Validate task DAG, cycles, and parallel ownership |
-| `agent-harness next` | Orchestrator | Compute conflict-free wave + capability-routed selectors |
-| `agent-harness dispatch-prompt <ID>` | Orchestrator | Render self-contained worker brief + signed `DispatchGrant` |
-| `agent-harness claim <ID>` | Worker | Atomically lease task, enforce capability gate, provision worktree |
-| `agent-harness heartbeat <ID>` | Worker | Renew lease TTL and detect repeated-error loops |
-| `agent-harness verify <ID>` | Worker | Run `verify_commands` in locked worktree CWD and sign HMAC receipt |
-| `agent-harness complete <ID>` | Worker | Hard-gated completion requiring passing HMAC + tree-bound receipt |
-| `agent-harness fail <ID>` | Worker / Orch. | Release lease, preserve WIP branch, trigger 3-stage escalation |
-| `agent-harness merge <ID>` | Orchestrator | Atomic 1-commit `--no-ff` merge with Git trailers |
-| `agent-harness audit` | Orchestrator / CI | Stateless audit of protected branch history and receipts |
-| `agent-harness hook <name>` | Runtime | Built-in `session-start`, `claude-session-start`, `claude-subagent-stop` |
-| `agent-harness protocol` | Any | Print the bundled normative protocol (`docs/PROTOCOL.md`) |
-
----
-
-## Local Customization (`.harness/local.json`)
-
-Each developer or machine can add a gitignored `.harness/local.json` to override model classes, selector profiles, cost ceilings, or provider URIs without polluting the repository:
-
-```json
-{
-  "providers": {
-    "board": "markdown://docs/tasks",
-    "coordinator": "git://origin"
-  },
-  "capability": {
-    "top_tier_class": "frontier",
-    "model_overrides": {
-      "my-local-model*": "standard"
-    }
-  }
-}
-```
+| `inspect` / `setup` / `bootstrap` / `doctor` | Setup | Read-only repo analysis, two-phase onboarding, scaffolding, and live diagnostics |
+| `storage status` / `storage migrate` | Storage | Inspect layout or atomically migrate among the 5 storage profiles |
+| `workflow` / `item` / `guide` | Workflows | Manage versioned DAG workflows, Mermaid `WORKFLOW.md`, work items, and dynamic briefs |
+| `session register-menu` / `show-menu` / `model-insights` | Capability | Runtime Capability Handshake and read-only empirical selector telemetry |
+| `add-task` / `validate-plan` / `next` / `dispatch-prompt` | Orchestrator | Register tasks, check DAG/ownership safety, compute waves, and issue `DispatchGrant`s |
+| `claim` / `heartbeat` / `verify` / `complete` / `fail` / `exec` | Worker | Isolated worktree lifecycle, CWD-locked local/CI/hybrid verification, and HMAC receipts |
+| `deliver` / `merge` / `sync` / `audit` / `guard-commit` | Delivery & Gov. | Explicit merge/PR/branch delivery, remote PR sync, pre-commit guard, and stateless audit |
+| `worktree include` / `deps gc` | Large Repos | Read-only sparse materialization and lockfile-hash dependency snapshot GC |
+| `workspace` / `ref resolve` | Multi-Repo | Parent-folder/virtual workspaces and strictly versioned `<repo>@<ref>:<path>` refs |
+| `conformance init-sandbox` / `grade` / `run` / `report` | Conformance | Standardized `C1`–`C6` sandboxes, objective grader, telemetry inspector, and parity report |
+| `hook` / `install-runtime-hooks` / `session-brief` / `protocol` | Runtime | Built-in Claude Code & Antigravity hook adapters, global installation, and bundled spec |
 
 ---
 
 ## Development & Testing
 
 ```bash
-python3 -m unittest discover -s tests -v
+PYTHONPATH="$(pwd)/src" python3 -m unittest discover -s tests -v
 ```
 
-See [docs/PROTOCOL.md](./docs/PROTOCOL.md) for the complete normative specification.
+Living documentation sync (CLI subcommands, zero broken relative links, and strictly valid JSON schema blocks):
+
+```bash
+PYTHONPATH="$(pwd)/src" python3 -m unittest tests/test_docs_sync.py -v
+```
 
 ## License
 

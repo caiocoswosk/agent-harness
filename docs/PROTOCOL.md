@@ -1,148 +1,165 @@
-# Harness Protocol (v2, vendor-neutral)
+# Harness Protocol (v2.0, Vendor-Neutral)
 
-This is the single normative specification for every agent (any runtime, any vendor) that works on this repository through `.harness/cli.py`. Adapter files (`AGENTS.md`, `CLAUDE.md`, `.agents/**`, `.claude/**`) only point here. Plan: [docs/plans/phase-9-universal-harness.md](../docs/plans/phase-9-universal-harness.md).
+This is the single normative specification for every AI coding agent (any runtime, any vendor) operating on a repository governed by `agent-harness` v2.0. Runtime adapter files (`AGENTS.md`, `CLAUDE.md`, `.agents/**`, `.claude/**`, and global runtime hooks) defer to this protocol.
 
-Conventions: `<ID>` is a task id (`T<n>`), `<AGENT>` is your agent id, `<RUNTIME>` is a free-form runtime name (for example `opencode`, `aider`, `codex`, `claude_code`, `antigravity`, `generic`). `--ecosystem` is an alias of `--runtime`.
+Conventions: `<ID>` is a task ID (`T<n>`), `<ITEM>` is an optional Level 1 work-item ID (`I<n>`), `<AGENT>` is your worker identifier, and `<RUNTIME>` is a free-form runtime name (for example `claude_code`, `antigravity`, `codex`, `opencode`, `aider`, `cursor`, `generic`). `--ecosystem` is an alias of `--runtime`.
 
 ---
 
-## 0. Work Intake (every request is a task)
+## 0. Setup, Storage Profiles & Stealth Mode
 
-Any change to a guarded path (see `.harness/governance.json`) or to production/cloud configuration is registered **before** work starts. Urgency never skips registration.
+Before mutating a repository, inspect or initialize its layout:
+
+- **Inspect (read-only):** `agent-harness inspect [--json]` — detects stacks, hooks, CI workflows, existing `AGENTS.md`/`CLAUDE.md`, and recommends a storage profile.
+- **Setup:** `agent-harness setup [--profile <profile>] [--preset <preset>] [--delivery <strategy>] [--verification <mode>]` — two-phase configuration generating `<harness_home>/config.json`, workflows, and `WORKFLOW.md`.
+- **Diagnostics:** `agent-harness doctor [--json]` — validates runtime environment, hooks, worktrees, and stealth leak hygiene.
+
+Five storage profiles are supported (`storage.profile` in `config.json`, reversible via `agent-harness storage migrate --to <profile>`):
+
+| Profile | Tracked in Git | Footprint & Trailers |
+| :--- | :---: | :--- |
+| `in-repo-tracked` | Yes | `.harness/`, `docs/tasks/`, `Harness-*` commit trailers |
+| `in-repo-hidden` | Yes | Config and docs consolidated under `.harness/` |
+| `in-repo-untracked` | **No** (Stealth) | Hidden via `.git/info/exclude`; `external-ledger` or `git-notes`; `local-only` leases |
+| `external-docs` | Partial | Config in `.harness/`; docs and plans live in an external directory |
+| `external-home` | **No** (Stealth) | Zero repo files; all state under `$XDG_DATA_HOME/agent-harness/projects/<slug>/` indexed in `$XDG_CONFIG_HOME/agent-harness/projects.json` |
+
+**Stealth invariants (`in-repo-untracked`, `external-home`):**
+- Never modify a pre-existing tracked `AGENTS.md`, `CLAUDE.md`, or `.gitignore`.
+- Never write `Harness-*` trailers into commits or pull request bodies (`storage.trailers` uses `external-ledger` or `git-notes`).
+- Keep `git status --porcelain` completely clean of harness artifacts.
+
+---
+
+## 1. Work Intake, Declarative Workflows & `guide`
+
+Every change to a guarded path (configured in `<harness_home>/governance.json`) or production/cloud configuration MUST be registered **before** editing files. Urgency never skips registration.
+
+### Level 1 — Optional Declarative Workflows (`workflow` / `item`)
+
+Repositories may define mutable, versioned DAG workflows in `<harness_home>/workflows/<workflow_id>.json` (immutable history under `workflows/history/<id>.v<N>.json`).
+
+- Start a tracked work item: `agent-harness item start --title "<title>" (--workflow <id> | --auto) [--request "<verbatim>"]`
+- Follow dynamic stage instructions: `agent-harness guide <ITEM_ID>` (or `agent-harness guide <TASK_ID>` for Level 2 tasks). Always consult `guide` rather than guessing stage rules.
+- Evaluate stage gates and transition: `agent-harness item advance <ITEM_ID> [--attest <uri>=<summary>] [--skip --skip-reason "<reason>"]`
+- Record human approvals or rejections: `agent-harness item approve <ITEM_ID> --via <cli|chat>` (honors `human_approval.mode`: `chat_or_cli` or `cli_only`) / `agent-harness item reject <ITEM_ID> --reason "<reason>"`
+- Reclassify scope cleanly without losing history: `agent-harness item reclassify <ITEM_ID> --to <workflow_id> --reason "<justification>"`
+
+### Level 2 — Parallel Task Board (`add-task`)
 
 ```bash
-agent-harness add-task --title "<title>" --plan-doc docs/plans/<phase>.md \
+agent-harness add-task --title "<title>" --plan-doc <plan.md> \
   --owned "<path/glob>" --verify "<objective command>" --dod "<criterion>" \
-  [--kind feature|fix|hotfix|ops|chore] [--effort low|medium|high] [--request "<verbatim request>"] \
-  [--depends-on <ID>] [--readonly <path>] [--phase <phase>] [--id T<n>] [--dry-run]
+  [--capability L1|L2|L3|L4|L5] [--kind feature|fix|hotfix|ops|chore] \
+  [--depends-on <ID>] [--readonly <path>] [--exclusive-resource <tag>] \
+  [--repo <alias>] [--cross-repo-ref <repo>@<ref>:<path>] [--request "<verbatim>"]
 ```
 
-- Each task is one Markdown file, `docs/tasks/<ID>.md` (YAML frontmatter + plan body). `add-task` writes it and appends a stub section to the plan doc if missing.
-- `kind` sets default limits: `hotfix` uses tighter limits and a minimal verify set; `ops` owns a runbook or report (for example `docs/reports/ops/**`) and verifies with objective probes.
-- Out-of-band work is registered retroactively in the same session: `add-task` → `claim <ID> --no-worktree` → `verify` → `complete`, plus a `governance.json` exemption for the resulting commit.
-- Migration: `migrate-tasks` can import a legacy v1 task list plus its state into `docs/tasks/` losslessly. `docs/tasks/` is the only board.
+- Each task is a Markdown file (`<tasks_dir>/<ID>.md` with YAML frontmatter + plan body).
+- Out-of-band emergency work must be registered retroactively in the same session (`add-task` → `claim --no-worktree` → `verify` → `complete`, plus a `governance.json` exemption referencing the commit prefix `>= 7` hex chars).
 
 ---
 
-## 1. Roles
+## 2. Roles
 
-- **Orchestrator** (one per session, any runtime): never edits guarded paths itself. It runs `reap-stale`, `next`, `dispatch-prompt` (or `run-wave`/`reserve-wave`), monitors with `status`/`events`, merges with `merge`, and audits with `audit`.
-- **Worker** (one per task): executes exactly one `<ID>` through the lifecycle in §2. Workers never merge, never edit orchestrator-owned files, and never edit files outside `owned_paths`.
-
-Dispatch one worker per task. Native subagent mode, headless runner mode, and sequential single-agent mode (§4) all use the same gates.
+- **Orchestrator** (one per session, any runtime): never edits guarded paths directly. It runs `reap-stale`, registers the runtime menu (`session register-menu`), computes conflict-free waves (`next`), dispatches workers (`dispatch-prompt` or `run-wave`/`reserve-wave`), monitors (`status`/`events`), delivers verified work (`deliver` / `merge` / `sync`), and audits (`audit`).
+- **Worker** (one per task): executes exactly one `<ID>` through §3 inside its isolated worktree. Workers never merge, never push unless explicitly instructed, never edit orchestrator-owned paths, and never touch files outside `owned_paths`.
 
 ---
 
-## 2. Worker Lifecycle
+## 3. Worker Lifecycle
 
-1. **Claim** — `agent-harness claim <ID> --agent <AGENT> --runtime <RUNTIME>`
-   - Exit `2` means a conflict (owned-path overlap, exclusive resource, unmet dependency, or insufficient capability). Stop and report.
-   - Returns `lease.worktree_path` (`.worktrees/<ID>` on branch `task/<id>`). Do all edits and commands inside it.
-2. **Edit** only inside `owned_paths`. Read `readonly_paths` and the plan section; never write to them.
-3. **Heartbeat** each edit/test cycle, at least every 90–120 s:
-   `agent-harness heartbeat <ID> --agent <AGENT> --iteration --note "<progress>"`
-   Pass `--error-sig <short_code>` on repeated errors. Exit `4` (loop, iteration cap, or timeout) means stop and call `fail`. Headless runners and `exec` send heartbeats automatically.
-4. **Commit** owned changes on `task/<id>` inside the worktree. Uncommitted or out-of-bounds changes block `verify`, `complete`, and `merge`.
-5. **Verify** — `agent-harness verify <ID> --agent <AGENT>`. It runs every `verify_commands` in the worktree and writes an HMAC-signed receipt bound to `HEAD` and the tree SHA.
-6. **Complete** only after `verify` exits `0`: `agent-harness complete <ID> --agent <AGENT> --summary "<factual summary>"`. Any later commit invalidates the receipt.
-7. **Fail** when blocked or when `verify` cannot pass: `agent-harness fail <ID> --agent <AGENT> --reason "<root cause>" --error-sig <short_code>`. Prior commits on `task/<id>` are preserved for the next attempt.
+1. **Claim** — `agent-harness claim <ID> --agent <AGENT> --runtime <RUNTIME> [--session <model>:<effort>] [--grant <grant_id>]`
+   - Exit `2` indicates a conflict (owned-path overlap, exclusive resource, unmet dependency, or capability/budget gate rejection). Stop and report.
+   - Returns `lease.worktree_path` (`.worktrees/<ID>` on branch `task/<id>`). All edits and commands MUST run inside that directory. For large repositories, sparse worktrees materialize `owned_paths`, `readonly_paths`, and lockfile-hash dependency snapshots automatically; add extra read-only paths via `agent-harness worktree include <ID> <path>`.
+2. **Edit** strictly within `owned_paths`. Read `readonly_paths`, the plan doc, and any versioned cross-repo refs (`agent-harness ref resolve <repo>@<ref>:<path>`), but never modify them.
+3. **Heartbeat** each cycle (at least every 60–120 s):
+   `agent-harness heartbeat <ID> --agent <AGENT> [--iteration] --note "<progress>" [--error-sig <code_id>]`
+   - Omit `--iteration` for keepalive-only renewals during long reads/waits; pass `--iteration` once per edit/test cycle.
+   - Exit `4` (repeated error loop, iteration cap, or timeout) means stop immediately and call `fail`. Wrap long synchronous commands with `agent-harness exec <ID> --agent <AGENT> -- <cmd>`.
+4. **Commit** all owned changes cleanly on `task/<id>` inside the worktree before running `verify`.
+5. **Verify** — `agent-harness verify <ID> --agent <AGENT> [--mode local|ci|hybrid] [--ci-workflow <name>] [--push]`
+   - Locks execution CWD to the assigned worktree, checks committed (`merge-base..HEAD`) and uncommitted ownership boundaries, executes `verify_commands`, optionally validates external CI checks bound to the exact `head_sha` (`ci` / `hybrid` modes), and writes an HMAC-SHA256 receipt bound to `head_sha`, `tree_sha`, and `ci_evidence`.
+6. **Complete** only after `verify` exits `0`: `agent-harness complete <ID> --agent <AGENT> --summary "<factual summary>"`. Any subsequent commit invalidates the receipt (exit `3`).
+7. **Fail** when blocked or unable to pass verification: `agent-harness fail <ID> --agent <AGENT> --reason "<root cause>" --error-sig <code_id>`. Prior WIP commits on `task/<id>` are preserved for the escalated retry.
 
-Prose is never proof. Only `verify` exit `0` followed by `complete` counts.
+Prose is never proof. Only a passing HMAC-signed receipt from `verify` followed by `complete` counts.
 
 ---
 
-## 3. Capability Gate (L1–L5)
+## 4. Vendor-Agnostic 2D Capability Routing & Runtime Handshake
 
-Tasks declare a semantic `capability` level, never a vendor model name. The router (`.harness/capabilities.json`, `.harness/core/capability.py`) maps levels to `(model_class, reasoning_effort)` pairs in O(1) time.
+Tasks declare semantic complexity `L1`–`L5`, never commercial vendor SKUs. The router (`core/capability.py`, `data/capabilities.json`) maps `(model_class, reasoning_effort)` in O(1) time with zero hardcoded vendor tables:
 
-| Level | Typical scope | Cost-ordered valid pairs (`class:effort`) |
+| Level | Typical Scope | Default Balanced Pairs (`class:effort`) |
 | :---: | :--- | :--- |
-| `L1` | configs, docs, shims, boilerplate | `economy:low` → `standard:low` |
-| `L2` | small fixes, straightforward adapters | `economy:high` → `standard:low` |
-| `L3` | feature modules, unit/integration suites | `standard:medium` |
-| `L4` | concurrency, security gates, complex state | `standard:high` → `frontier:medium` |
-| `L5` | cross-cutting architecture, surgical recovery | `frontier:high` → `standard:high` |
+| `L1` | Configs, docs, shims, boilerplate | `economy:low` → `standard:low` |
+| `L2` | Small fixes, straightforward adapters | `economy:high` → `standard:low` |
+| `L3` | Feature modules, unit/integration suites | `standard:medium` |
+| `L4` | Concurrency, security gates, complex state | `standard:high` → `frontier:medium` |
+| `L5` | Cross-cutting architecture, surgical recovery | `frontier:high` → `standard:high` |
 
-Rules the gate enforces:
+### Runtime Capability Handshake (`session register-menu`)
 
-- **Hard floor:** if the session's selectors and controllable effort cannot reach `required_level`, `next` withholds the task (`blocked_by_capability`) and `claim` exits `2` (`CAPABILITY_INSUFFICIENT`).
-- **Cost ceiling:** a task of level `L1`–`L3` must not run on a session more expensive than its ceiling. Use the cheapest sufficient explicit selector, or pass `--allow-overcost` (otherwise `COST_CEILING_EXCEEDED`).
-- **`inherit` policy:** `inherit` is never treated as `L3`. It is allowed only when the parent session's live `(class, effort)` is known and inside `[min_level, cost_ceiling]`.
-- **Drift:** pass the live session with `--session <model>:<effort>` (or let the runtime adapter supply it). A model switch mid-session invalidates prior dispatch grants, and `claim` re-verifies the grant.
-- **Escalation:** after a failed attempt the task moves to the next stage of the escalation ladder in `capabilities.json` (direct → diagnostic with diff/stderr → surgical containment). Ask `next` or `dispatch-prompt` for the current level; never guess it.
+At session start, any runtime or orchestrator advertises its live model, effort, and available subagent selectors into `<state_dir>/runtime-menu-<runtime>.json`:
 
-Each runtime adapter tells the orchestrator how to map levels to its own selectors. No adapter may hardcode a model name into the protocol.
+```bash
+agent-harness session register-menu --runtime <RUNTIME> \
+  --session-model <model> --session-class <economy|standard|frontier> \
+  --session-effort <low|medium|high> [--can-override-effort | --no-override-effort] \
+  --selector <name>:<class>[:<effort>]
+```
 
----
+Inspect active menus with `agent-harness session show-menu [--runtime <RUNTIME>] [--json]`, and review read-only empirical selector accuracy with `agent-harness session model-insights [--min-samples <N>] [--json]`.
 
-## 4. Execution Modes
+### Enforcement Rules
 
-All three modes use the same claim/heartbeat/verify/complete gates.
-
-1. **Native subagent mode** — the host's own subagent tool receives the compact output of `dispatch-prompt <ID> --runtime <RUNTIME>` and the selector/effort from `next --json`. The worker must not use runtime-level isolation; `claim` creates the worktree.
-2. **Headless runner mode** — `run-task <ID>` and `run-wave` spawn an external AI CLI through `HARNESS_RUNNER_CMD` or a runner profile in `.harness/local.json` (`runner.cmd` or `runner.profiles.<name>`). The harness renews the lease in the background and checkpoints WIP commits. `reserve-wave` pre-reserves a wave on the coordinator so concurrent orchestrators do not double-spawn. Supported CLIs include OpenCode, Aider, Codex CLI, Claude Code, and custom scripts.
-3. **Sequential single-agent mode** — one agent runs `claim → edit in .worktrees/<ID> → verify → complete → merge` itself.
-
-For long synchronous commands (for example an E2E suite), wrap them with `exec <ID> --agent <AGENT> -- <cmd>`. It renews the lease while the command runs.
-
-Use `session-brief --runtime <RUNTIME>` for a one-line snapshot in session hooks. Its output is the only status summary hooks should print.
+- **4-Layer Resolution:** (1) registered `RuntimeMenu`, (2) extensible `SessionIntrospector` (generic env vars & transcript discovery), (3) `.harness/local.json` overrides, (4) universal `inherit`-only fallback (`handshake_recommended: true`).
+- **Budget Profiles (`budget` | `balanced` | `quality`):** resolved via `HARNESS_BUDGET_PROFILE` > `.harness/local.json` > `config.json` > `balanced`.
+- **Hard Floor & Cost Ceiling:** insufficient sessions fail with `CAPABILITY_INSUFFICIENT` (exit `2`); over-ceiling dispatches fail with `COST_CEILING_EXCEEDED` (exit `2`) unless `--allow-overcost` is explicitly passed.
+- **Anti-Drift `DispatchGrant`:** `next` and `dispatch-prompt` issue short-lived HMAC-signed `DispatchGrant`s bound to the live session fingerprint; `claim --grant <id>` rejects expired or drifted sessions (`SESSION_DRIFT_DETECTED`, exit `2`).
+- **3-Stage Cognitive Escalation:** retries escalate both capability level (+1/+2 up to `L5`) and prompt discipline (`Direct` → `Diagnostic + Diff/Stderr` → `Surgical Containment`).
 
 ---
 
-## 5. State & Storage
+## 5. Delivery, Hybrid/CI Verification & Remote Sync
+
+Delivery strategies are **explicit** — never silently inferred if unconfigured everywhere (exits `2` with `STRATEGY_REQUIRED`). Precedence: CLI flags > active workflow stage `delivery` block > `config.json` `delivery` block.
+
+- **`local-merge`** (or backwards-compatible `agent-harness merge <ID>`): validates receipt and clean worktree, merges `--no-ff task/<id>` into the protected branch, folds `status: merged` and `merge_commit` into `<ID>.md`, and writes proof per `storage.trailers` (`commit`, `git-notes`, or `external-ledger`).
+- **`pull-request`**: pushes branch (when enabled), opens or updates a PR via `DeliveryProvider` (`github://` or `plugin://`), injects stealth-safe **Related Pull Requests** cross-links for multi-repo or sibling PRs, and transitions status to `awaiting_review`, `pr_open` (`--draft`), or `merged` (`--merge-owner harness`). Supports `--dependent-policy wait_for_merge` (default) or `stacked_pr` (`--stacked`).
+- **`branch-only`**: pushes the verified branch (if enabled) and marks the task `delivered`.
+- **Sync:** `agent-harness sync [--json]` queries `DeliveryProvider.sync_status()`, transitions remotely merged PRs to `merged`, unlocks waiting dependents, and prunes completed worktrees.
+
+---
+
+## 6. Multi-Repo Workspaces (Zero Extra Git Control-Plane Repo)
+
+Coordinate sibling or scattered Git repositories without creating a parent `.git` repository:
+
+- **Workspace modes:** parent-folder (`<parent>/.harness/workspace.json`) or virtual (`$XDG_DATA_HOME/agent-harness/workspaces/<name>/workspace.json` indexed in `$XDG_CONFIG_HOME/agent-harness/workspaces.json`).
+- **Commands:** `workspace create`, `workspace attach`, `workspace status`, `workspace audit`.
+- **Repo-scoped ownership:** tasks with `--repo <alias>` scope `owned_paths` to `(repo, path)`, so identical paths across different repositories never falsely collide.
+- **Strictly versioned cross-repo refs:** `--cross-repo-ref <repo>@<ref>:<path>` resolved via `agent-harness ref resolve <repo>@<ref>:<path> [--materialize]`. Uses `git show <resolved_sha>:<path>` (immune to the checked-out branch) and flags `CROSS_REPO_REF_DRIFT` when the target ref moves.
+
+---
+
+## 7. State, Pluggable Providers & Security Gates
 
 | Artifact | Location | Tracked in Git |
-| :--- | :--- | :--- |
-| Task definitions and status | `docs/tasks/<ID>.md` (default board `markdown://docs/tasks`) | yes (orchestrator-owned) |
-| Lease / claim lock | remote branch `task/<id>` (`git://origin`), local ref fallback when offline | branch refs |
-| Merge proof | Git commit trailers on `main`: `Harness-Task`, `Harness-Capability`, `Harness-Verified-Tree`, `Harness-Receipt-HMAC` | yes (commits) |
-| Receipt HMAC secret | `<git-common-dir>/harness/secret` (mode `0600`, outside worktrees) | no |
-| Live status, state, event log, receipts, CLI lock | `<git-common-dir>/harness/{state.json,STATUS.md,events.jsonl,receipts/,.lock}`, shared by the main checkout and every `.worktrees/<ID>` (print it with `agent-harness state-dir`) | no (inside `.git/`) |
-| Routing and capability matrix | `.harness/capabilities.json` | yes |
-| Local overrides | `.harness/local.json` (gitignored) | no |
+| :--- | :--- | :---: |
+| Task board | `<tasks_dir>/<ID>.md` (`markdown://docs/tasks`) | Profile-dependent |
+| Workflows & history | `<harness_home>/workflows/<id>.json` & `history/` | Profile-dependent |
+| Runtime state, receipts, events, grants, menus, secret (`0600`) | `<git-common-dir>/harness/` (override: `--state-dir` / `HARNESS_STATE_DIR`) | No |
+| Machine-local overrides | `<harness_home>/local.json` | No |
+| Lease coordination | `git://origin` (`task/<id>` refs, offline/local-only fallback) | Branch refs |
 
-**State directory resolution:** `--state-dir <path>` (global flag, exported to child processes) or `HARNESS_STATE_DIR`, then `<git-common-dir>/harness/`, then `<root>/.harness/` when the root is not a git repository. Tests and sandboxes should set `HARNESS_STATE_DIR` instead of reading `.harness/` directly.
-
-**Legacy migration:** state written by older CLIs to `<main checkout>/.harness/{state.json,STATUS.md,events.jsonl,receipts/}` is copied into the state directory on the first CLI run that resolves it (copy, fsync, sha256 verify). Existing target files are never overwritten; divergent ones are listed under `conflicts_kept_target` in `<state-dir>/MIGRATED_FROM_LEGACY.json`, whose presence makes later runs a no-op. Legacy files are left in place and are no longer read; remove them manually after checking the marker.
-
-The legacy v1 task list and routing files are retired. The board is `docs/tasks/`; routing defaults are built into the CLI and refined by `capabilities.json`.
+Four abstract Dependency Inversion ports (`core/ports.py`) are resolved via `PluginRegistry` (`providers/registry.py`) in order: CLI flag > env (`HARNESS_BOARD`, `HARNESS_COORDINATOR`, `HARNESS_DELIVERY`, `HARNESS_CI`) > `local.json` > built-in defaults (`markdown://`, `git://`, `github://`, or `plugin://module.path:ClassName`).
 
 ---
 
-## 6. Adapters (pluggable task boards and leases)
+## 8. Audit, Commit Guard & Conformance
 
-The core depends on two ports, `TaskBoardProvider` and `LeaseCoordinator` (`.harness/core/ports.py`). They are selected by URI, in this precedence order: explicit argument, then env (`HARNESS_BOARD`, `HARNESS_COORDINATOR`), then `.harness/local.json` (`board_uri` / `coordinator_uri`), then defaults.
-
-- Built-in: `markdown://docs/tasks` (board), `git://origin` (coordinator; offline local fallback).
-- External: `plugin://<module.path>:<ClassName>[/target][?key=val]` loads a class implementing the port. GitHub Issues/Projects, Linear, and Notion are candidates. An adapter must implement the port's methods exactly and must not change `.harness/core/`.
-
----
-
-## 7. Gates
-
-1. **Ownership:** `claim` rejects overlapping `owned_paths` and `exclusive_resources`. `verify`, `complete`, `merge`, and `audit` check both committed (`merge-base..HEAD`) and uncommitted changes against `owned_paths`.
-2. **Receipts:** `verify` runs in the task worktree only. A receipt embeds `head_sha` and `tree_sha` and is HMAC-SHA256 signed with the local secret. `complete` and `merge` reject a receipt whose `HEAD` or tree moved after `verify`, or whose signature does not match.
-3. **Loop and limit guards:** `max_iterations`, `timeout_sec`, `heartbeat_ttl_sec`, and repeated `--error-sig` (exit `4`) stop a worker. `reap-stale` releases expired leases and escalates them.
-4. **Dependencies:** dependents unlock only after the parent reaches `merged` on the protected branch, not at `verified`.
-
----
-
-## 8. Merge
-
-Only the orchestrator merges, and only through the harness:
-
-```bash
-agent-harness merge <ID> [--dry-run] [--trailer "<Key: value>"] [--into <branch>]
-```
-
-`merge` requires a `done` task, a valid receipt for the current attempt, a clean worktree, and a clean orchestrator checkout outside orchestrator-owned paths. It runs `git merge --no-ff task/<id>` on the protected branch, writes the trailers in §5, and never fast-forwards by hand. Never call `git merge` for task branches yourself.
-
----
-
-## 9. Audit & Commit Guard
-
-- `audit [--json]` exits `1` on unmapped work: direct commits to the protected branch that touch guarded paths, merges of non-`task/<id>` branches, `done` tasks without a valid receipt, task docs missing a plan section, and uncommitted guarded changes in the orchestrator checkout. It reads Git refs and trailers, so it works from any worktree.
-- Configuration: `.harness/governance.json` (`protected_branch`, `guarded_paths`, `orchestrator_paths`, `audit_since`, `exemptions[]` with a commit prefix of at least 7 hex characters, `task`, and `reason`). Exemptions are for work already registered retroactively only.
-- `.githooks/pre-commit` runs `guard-commit`, which blocks guarded commits on the protected branch. Install once per clone with `install-hooks`. Emergency bypass: `HARNESS_ALLOW_DIRECT_COMMIT=1`, which must be followed by retroactive registration (§0) in the same session.
-- CI (`.github/workflows/harness-governance.yml`) runs the harness tests, `validate-plan`, and `audit` on pushes and pull requests to the protected branch.
-- Session hooks run `session-brief` and print the intake reminder.
+- **`audit [--json]`:** stateless single-pass verification of protected branch history since `audit_since`, merge ownership, receipt/ledger/notes integrity, and checkout cleanliness. Honors `governance.enforcement`: `advisory` (warn, exit `0`), `scoped` (enforce harness-managed work), `strict` (enforce all guarded commits, exit `1` on findings).
+- **`guard-commit`:** pre-commit hook blocking guarded commits on the protected branch; chains pre-existing hooks (`pre-commit.pre-harness`) when `respect_existing_hooks: true`. Emergency bypass: `HARNESS_ALLOW_DIRECT_COMMIT=1` followed by retroactive intake (§1).
+- **Conformance (`conformance init-sandbox|grade|run|report`):** objectively grades any agent runtime across standardized scenarios `C1`–`C6` using real Git state, HMAC receipts, stealth checks, multi-repo refs, and `RuntimeTelemetryInspector` (zero trust in agent prose).

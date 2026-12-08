@@ -42,6 +42,7 @@ from agent_harness import __version__
 from agent_harness.core import artifacts as artifacts_core
 from agent_harness.core import capability as cap
 from agent_harness.core import ci_verify as ci_verify_core
+from agent_harness.core import conformance as conformance_core
 from agent_harness.core import delivery as delivery_core
 from agent_harness.core import doctor as doctor_core
 from agent_harness.core import inspect_repo as inspect_core
@@ -541,18 +542,55 @@ def _capability_runtime(raw: str | None) -> str:
     return cleaned
 
 
+def _local_config_has_budget_profile(path: pathlib.Path | None) -> bool:
+    if path is None or not path.is_file():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    section = raw.get("capability") if isinstance(raw.get("capability"), dict) else raw
+    val = section.get("budget_profile")
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _project_budget_profile(root: pathlib.Path) -> str | None:
+    cfg_doc = _load_project_config_dict(root)
+    raw = cfg_doc.get("budget_profile")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def _capability_config(root: pathlib.Path, env: dict[str, str] | None = None) -> cap.CapabilityConfig:
-    """Load capabilities.json merged with workspace-local `local.json` and env overrides."""
+    """Load capabilities.json merged with project config.json budget_profile, workspace-local `local.json`, and env overrides."""
     env_map = os.environ if env is None else env
     hdir = _harness_home(root)
     cfg_candidate = hdir / "capabilities.json"
     if not cfg_candidate.is_file():
         cfg_candidate = root / HARNESS_DIR_NAME / "capabilities.json"
     cfg_path = cfg_candidate if cfg_candidate.is_file() else cap.DEFAULT_CONFIG_PATH
+
     if env_map.get("HARNESS_LOCAL_CONFIG"):
-        return cap.load_capability_config(cfg_path, local_path=None, env=env_map)
-    local_candidate = _local_config_path(root)
-    return cap.load_capability_config(cfg_path, local_path=local_candidate, env=env_map)
+        local_override: pathlib.Path | None = pathlib.Path(env_map["HARNESS_LOCAL_CONFIG"])
+        local_arg: pathlib.Path | None = None
+    else:
+        local_override = _local_config_path(root)
+        local_arg = local_override
+
+    # Precedence: HARNESS_BUDGET_PROFILE > local.json > project config.json > capabilities.json default
+    proj_budget: str | None = None
+    if not env_map.get("HARNESS_BUDGET_PROFILE", "").strip() and not _local_config_has_budget_profile(local_override):
+        proj_budget = _project_budget_profile(root)
+
+    return cap.load_capability_config(
+        cfg_path,
+        local_path=local_arg,
+        budget_profile=proj_budget,
+        env=env_map,
+    )
 
 
 def _grant_secret(root: pathlib.Path) -> bytes:
@@ -645,9 +683,10 @@ def _has_live_session_signal(
     session_spec: str | None = None,
     grant_arg: str | None = None,
     runtime: str | None = None,
+    root: pathlib.Path | None = None,
     env: dict[str, str] | None = None,
 ) -> bool:
-    """Return True when live capability/drift gating is activated via flag, grant, or HARNESS_SESSION* env."""
+    """Return True when live capability/drift gating is activated via flag, grant, registered RuntimeMenu, or HARNESS_SESSION* env."""
     env_map = os.environ if env is None else env
     if session_spec is not None:
         return True
@@ -656,6 +695,15 @@ def _has_live_session_signal(
     for key in ("HARNESS_SESSION", "HARNESS_SESSION_MODEL", "HARNESS_SESSION_EFFORT", "HARNESS_TRANSCRIPT_PATH"):
         if env_map.get(key, "").strip():
             return True
+    if root is not None:
+        try:
+            menu = cap.load_runtime_menu(state_dir(root), _capability_runtime(runtime))
+            if menu is not None:
+                return True
+        except cap.CapabilityConfigError:
+            return True
+        except OSError:
+            pass
     return False
 
 
@@ -679,6 +727,7 @@ def _build_live_session(
         runtime=_capability_runtime(runtime),
         session_spec=session_spec,
         config=cfg,
+        state_dir=state_dir(root),
         env=env_map,
     )
 
@@ -762,10 +811,11 @@ def load_tasks_and_routing(root: pathlib.Path) -> tuple[dict[str, Any], dict[str
         for rt in cfg.selector_overrides:
             if rt not in runtimes and rt not in ("generic", "agnostic"):
                 runtimes.append(rt)
+        sdir = state_dir(root)
         for eco in runtimes:
             effort_map: dict[str, dict[str, str]] = {}
             for eff in ("low", "medium", "high"):
-                rec = cap.default_selector_for_level(eco, eff, cfg)
+                rec = cap.default_selector_for_level(eco, eff, cfg, state_dir=sdir)
                 effort_map[eff] = {"model": rec.selector, "effort": rec.effort}
             routing_doc["ecosystems"][eco] = {"effort_to_model": effort_map}
         adapters = load_runtime_adapters(hdir)
@@ -801,6 +851,7 @@ def model_for_runtime(
     routing_doc: dict[str, Any] | None = None,
     level: str | None = None,
     cfg: cap.CapabilityConfig | None = None,
+    state_dir_path: pathlib.Path | None = None,
 ) -> str:
     """Open runtime names: known runtimes map through capability selectors or routing; others get `inherit`."""
     if runtime and runtime in (ts.get("current_models") or {}):
@@ -808,7 +859,7 @@ def model_for_runtime(
     if runtime and (routing_doc is None or routing_doc.get("_source") != "routing_json"):
         lvl = level or ts.get("current_capability") or ts.get("current_effort") or "L3"
         try:
-            return cap.default_selector_for_level(runtime, str(lvl), cfg).selector
+            return cap.default_selector_for_level(runtime, str(lvl), cfg, state_dir=state_dir_path).selector
         except Exception:
             return "inherit"
     return (ts.get("current_models") or {}).get(runtime or "", "inherit")
@@ -1769,7 +1820,7 @@ def cmd_next(args: argparse.Namespace) -> int:
     eco = args.ecosystem
     session_spec = getattr(args, "session", None)
     allow_overcost = _allow_overcost(args)
-    live_gate = _has_live_session_signal(session_spec=session_spec, runtime=eco)
+    live_gate = _has_live_session_signal(session_spec=session_spec, runtime=eco, root=root)
 
     output: list[dict[str, Any]] = []
     blocked_by_capability: list[dict[str, Any]] = []
@@ -1790,6 +1841,8 @@ def cmd_next(args: argparse.Namespace) -> int:
                 "parent_class": p_class,
                 "session_source": session.session_source,
                 "declared_model": session.declared_model,
+                "budget_profile": cfg.budget_profile,
+                "handshake_recommended": session.handshake_recommended,
                 "fingerprint": router.session_fingerprint(session),
             }
             candidates = _eligible_pending_tasks(state, tasks_doc)
@@ -1896,11 +1949,14 @@ def cmd_next(args: argparse.Namespace) -> int:
                 if task.get("cross_repo_refs"):
                     item["cross_repo_refs"] = list(task["cross_repo_refs"])
                 if eco:
+                    sdir = state_dir(root)
                     item["recommended_model"] = model_for_runtime(
-                        ts, eco, routing_doc=routing_doc, level=eff_lvl, cfg=cfg
+                        ts, eco, routing_doc=routing_doc, level=eff_lvl, cfg=cfg, state_dir_path=sdir
                     )
                     if routing_doc.get("_source") != "routing_json":
-                        item["recommended_effort"] = cap.default_selector_for_level(eco, eff_lvl, cfg).effort
+                        item["recommended_effort"] = cap.default_selector_for_level(
+                            eco, eff_lvl, cfg, state_dir=sdir
+                        ).effort
                     item["ecosystem"] = eco
                 output.append(item)
 
@@ -1947,6 +2003,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         session_spec=session_spec,
         grant_arg=grant_arg,
         runtime=args.ecosystem,
+        root=root,
     )
 
     verified_grant: DispatchGrant | None = None
@@ -3060,10 +3117,11 @@ def cmd_dispatch_prompt(args: argparse.Namespace) -> int:
 
     session_spec = getattr(args, "session", None)
     allow_overcost = _allow_overcost(args)
-    live_gate = _has_live_session_signal(session_spec=session_spec, runtime=eco)
+    live_gate = _has_live_session_signal(session_spec=session_spec, runtime=eco, root=root)
 
     grant_id: str | None = None
-    single_model = len(cap.default_selectors_for_runtime(eco)) <= 1
+    sdir = state_dir(root)
+    single_model = len(cap.default_selectors_for_runtime(eco, state_dir=sdir)) <= 1
     if live_gate:
         live_session = _build_live_session(root, runtime=eco, session_spec=session_spec, config=cfg)
         single_model = len(live_session.selectors) <= 1
@@ -3085,9 +3143,9 @@ def cmd_dispatch_prompt(args: argparse.Namespace) -> int:
                 persist_grant(root, decision.grant)
             grant_id = decision.grant.grant_id
     else:
-        model = model_for_runtime(ts, eco, routing_doc=routing_doc, level=effective_level, cfg=cfg)
+        model = model_for_runtime(ts, eco, routing_doc=routing_doc, level=effective_level, cfg=cfg, state_dir_path=sdir)
         effort_display = (
-            cap.default_selector_for_level(eco, effective_level, cfg).effort
+            cap.default_selector_for_level(eco, effective_level, cfg, state_dir=sdir).effort
             if routing_doc.get("_source") != "routing_json"
             else ts["current_effort"]
         )
@@ -7351,6 +7409,406 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_selector_flag(spec: str, *, default_can_override: bool) -> dict[str, Any]:
+    """Parse `--selector <name:class[:effort]>` or `inherit` into a RuntimeMenuSelector dict."""
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("Empty --selector specification")
+    if raw.lower() in ("inherit", "inherit:inherit"):
+        return {"name": "inherit", "is_inherit": True, "can_override_effort": default_can_override}
+    parts = [p.strip() for p in raw.split(":")]
+    if len(parts) not in (2, 3) or not parts[0]:
+        raise ValueError(
+            f"Invalid --selector {spec!r}: expected 'inherit' or '<name>:<economy|standard|frontier>[:<low|medium|high>]'"
+        )
+    name = parts[0]
+    cls_norm = cap.normalize_model_class(parts[1])
+    if cls_norm is None:
+        raise ValueError(
+            f"Invalid model class in --selector {spec!r}: expected economy, standard, or frontier"
+        )
+    if len(parts) == 2:
+        return {
+            "name": name,
+            "model_class": cls_norm,
+            "can_override_effort": default_can_override,
+        }
+    raw_eff = parts[2].lower()
+    if raw_eff in ("*", "any", "auto", "override"):
+        return {
+            "name": name,
+            "model_class": cls_norm,
+            "can_override_effort": True,
+        }
+    eff_norm = cap.normalize_effort(raw_eff)
+    if eff_norm is None:
+        raise ValueError(
+            f"Invalid effort in --selector {spec!r}: expected low, medium, or high"
+        )
+    return {
+        "name": name,
+        "model_class": cls_norm,
+        "fixed_effort": eff_norm,
+        "can_override_effort": False,
+    }
+
+
+def _cmd_session_register_menu(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    now = utc_now(args.now)
+
+    if args.file and args.json_data:
+        print("Specify at most one of --file or --json-data.", file=sys.stderr)
+        return 2
+
+    menu_data: dict[str, Any] = {}
+    if args.file:
+        src_path = pathlib.Path(args.file).expanduser()
+        if not src_path.is_file():
+            print(f"Runtime menu file not found: {src_path}", file=sys.stderr)
+            return 1
+        try:
+            loaded = json.loads(src_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"Failed to read runtime menu JSON {src_path}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(loaded, dict):
+            print(f"Runtime menu file must contain a JSON object: {src_path}", file=sys.stderr)
+            return 2
+        menu_data = dict(loaded)
+    elif args.json_data:
+        try:
+            loaded = json.loads(args.json_data)
+        except json.JSONDecodeError as exc:
+            print(f"Invalid --json-data payload: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(loaded, dict):
+            print("--json-data must decode to a JSON object.", file=sys.stderr)
+            return 2
+        menu_data = dict(loaded)
+
+    if args.session_model is not None:
+        menu_data["session_model"] = args.session_model
+    if args.session_class is not None:
+        menu_data["session_class"] = args.session_class
+    if args.session_effort is not None:
+        menu_data["session_effort"] = args.session_effort
+    if args.can_override_effort is not None:
+        menu_data["can_override_effort"] = bool(args.can_override_effort)
+
+    default_override = bool(menu_data.get("can_override_effort", False))
+    if args.selector:
+        existing_selectors = list(menu_data.get("selectors") or [])
+        try:
+            for sel_spec in args.selector:
+                existing_selectors.append(
+                    _parse_selector_flag(sel_spec, default_can_override=default_override)
+                )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        menu_data["selectors"] = existing_selectors
+
+    sdir = state_dir(root)
+    try:
+        menu = cap.register_runtime_menu(sdir, args.runtime, menu_data, now=now)
+    except (cap.CapabilityConfigError, ValueError) as exc:
+        print(f"Invalid runtime menu: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Failed to persist runtime menu: {exc}", file=sys.stderr)
+        return 1
+
+    saved_path = cap.runtime_menu_path(sdir, menu.runtime)
+    payload = {
+        "registered": True,
+        "runtime": menu.runtime,
+        "path": str(saved_path),
+        "menu": menu.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        sess_parts = [
+            p for p in (menu.session_model, menu.session_class, menu.session_effort) if p
+        ]
+        sess_desc = " / ".join(sess_parts) if sess_parts else "unspecified"
+        print(
+            f"Registered runtime capability menu for '{menu.runtime}' at {saved_path} "
+            f"(session: {sess_desc}, selectors: {len(menu.selectors)}, "
+            f"can_override_effort: {menu.can_override_effort})."
+        )
+    return 0
+
+
+def _cmd_session_show_menu(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    sdir = state_dir(root)
+
+    if args.runtime:
+        try:
+            menu = cap.load_runtime_menu(sdir, args.runtime)
+        except cap.CapabilityConfigError as exc:
+            print(f"Malformed runtime menu: {exc}", file=sys.stderr)
+            return 1
+        target_path = cap.runtime_menu_path(sdir, args.runtime)
+        payload = {
+            "runtime": args.runtime,
+            "registered": menu is not None,
+            "path": str(target_path),
+            "menu": menu.to_dict() if menu is not None else None,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            if menu is None:
+                print(
+                    f"No runtime capability menu registered for '{args.runtime}' (expected {target_path}). "
+                    f"Register one with: {CLI_CMD} session register-menu --runtime {args.runtime} ..."
+                )
+            else:
+                lines = [
+                    f"Runtime Capability Menu ({menu.runtime}) — {target_path}",
+                    f"  Registered At:       {menu.registered_at or 'unknown'}",
+                    f"  Session Model:       {menu.session_model or 'unspecified'}",
+                    f"  Session Class:       {menu.session_class or 'unspecified'}",
+                    f"  Session Effort:      {menu.session_effort or 'unspecified'}",
+                    f"  Can Override Effort: {menu.can_override_effort}",
+                    f"  Selectors ({len(menu.selectors)}):",
+                ]
+                for sel in menu.selectors:
+                    cls_str = "inherit" if sel.is_inherit else (sel.model_class or "unclassified")
+                    eff_str = sel.fixed_effort or ("overrideable" if sel.can_override_effort else "session")
+                    lines.append(f"    - {sel.name}: class={cls_str}, effort={eff_str}")
+                print("\n".join(lines))
+        return 0
+
+    menus: list[dict[str, Any]] = []
+    if sdir.is_dir():
+        candidates = sorted(sdir.glob("runtime-menu-*.json"))
+        generic_path = sdir / "runtime-menu.json"
+        if generic_path.is_file():
+            candidates.append(generic_path)
+        for path in candidates:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                rt_name = str(raw.get("runtime") or "").strip() or None
+                loaded = cap.load_runtime_menu(sdir, rt_name) if path.name != "runtime-menu.json" else cap.load_runtime_menu(sdir, None)
+                if loaded is not None:
+                    menus.append({"path": str(path), "menu": loaded.to_dict()})
+            except (OSError, ValueError, cap.CapabilityConfigError):
+                continue
+
+    payload_all = {
+        "registered": len(menus) > 0,
+        "count": len(menus),
+        "menus": [entry["menu"] for entry in menus],
+        "paths": [entry["path"] for entry in menus],
+    }
+    if args.json:
+        print(json.dumps(payload_all, indent=2, ensure_ascii=False))
+    else:
+        if not menus:
+            print(
+                f"No runtime capability menus registered under {sdir}. "
+                f"Register one with: {CLI_CMD} session register-menu --runtime <name> ..."
+            )
+        else:
+            print(f"Registered runtime capability menus ({len(menus)}):")
+            for entry in menus:
+                m = entry["menu"]
+                print(
+                    f"  - {m['runtime']}: model={m.get('session_model') or 'n/a'} "
+                    f"class={m.get('session_class') or 'n/a'} "
+                    f"effort={m.get('session_effort') or 'n/a'} "
+                    f"selectors={len(m.get('selectors') or [])} ({entry['path']})"
+                )
+    return 0
+
+
+def _cmd_session_model_insights(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    sdir = state_dir(root)
+    menu: cap.RuntimeMenu | None = None
+    with contextlib.suppress(cap.CapabilityConfigError, OSError):
+        menu = cap.load_runtime_menu(sdir, getattr(args, "runtime", None))
+    report = cap.analyze_model_insights(
+        state_file(root, EVENTS_FILE_NAME),
+        min_samples=args.min_samples,
+        failure_threshold=args.failure_threshold,
+        runtime_menu=menu,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(cap.render_model_insights_text(report))
+    return 0
+
+
+def cmd_session(args: argparse.Namespace) -> int:
+    subcmd = args.session_command
+    if subcmd == "register-menu":
+        return _cmd_session_register_menu(args)
+    if subcmd == "show-menu":
+        return _cmd_session_show_menu(args)
+    if subcmd == "model-insights":
+        return _cmd_session_model_insights(args)
+    print(f"Unknown session subcommand: {subcmd}", file=sys.stderr)
+    return 1
+
+
+def _cmd_conformance_init_sandbox(args: argparse.Namespace) -> int:
+    try:
+        spec = conformance_core.init_sandbox(
+            args.scenario_id,
+            target_dir=args.dir,
+            stealth_profile=args.stealth_profile,
+        )
+    except (conformance_core.ConformanceError, ValueError, OSError) as exc:
+        print(f"Conformance init-sandbox failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(spec.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        lines = [
+            f"Initialized Conformance Sandbox {spec.scenario_id}",
+            f"  Sandbox Dir: {spec.sandbox_dir}",
+            f"  Repo Dir:    {spec.repo_dir}",
+            f"  Meta File:   {spec.meta_path}",
+            f"  Profile:     {spec.profile}",
+        ]
+        if spec.repos:
+            lines.append("  Repos:")
+            for alias, path in spec.repos.items():
+                lines.append(f"    - {alias}: {path}")
+        lines.extend(["", "Scenario Prompt:", spec.prompt])
+        print("\n".join(lines))
+    return 0
+
+
+def _cmd_conformance_grade(args: argparse.Namespace) -> int:
+    try:
+        grade = conformance_core.grade_sandbox(
+            args.sandbox_dir,
+            scenario_id=args.scenario,
+            runtime=args.runtime,
+            telemetry_paths=args.telemetry or None,
+        )
+    except (conformance_core.ConformanceError, ValueError, OSError) as exc:
+        print(f"Conformance grade failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(grade.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        status_label = grade.status.upper()
+        lines = [
+            f"Conformance Grade — {grade.scenario_id} [{grade.runtime}]: {status_label}",
+            f"  Sandbox: {grade.sandbox_dir}",
+        ]
+        for chk in grade.checks:
+            mark = "PASS" if chk.passed else chk.severity.upper()
+            lines.append(f"  [{mark}] {chk.check_id}: {chk.message}")
+        if grade.notes:
+            lines.append(f"  Notes: {grade.notes}")
+        print("\n".join(lines))
+    return 0 if grade.passed else 1
+
+
+def _cmd_conformance_run(args: argparse.Namespace) -> int:
+    try:
+        grades = conformance_core.run_conformance(
+            args.runtime,
+            args.scenarios,
+            driver_cmd=args.driver_cmd,
+            results_dir=args.results_dir,
+            sandboxes_root=args.sandboxes_root,
+            dry_run=args.dry_run,
+            timeout_sec=args.timeout,
+        )
+    except (conformance_core.ConformanceError, ValueError, OSError) as exc:
+        print(f"Conformance run failed: {exc}", file=sys.stderr)
+        return 1
+
+    report_path: str | None = None
+    if args.out:
+        out_p = pathlib.Path(args.out).expanduser().resolve()
+        conformance_core.render_parity_report(grades, out_path=out_p)
+        report_path = str(out_p)
+
+    all_passed = all(g.passed for g in grades)
+    if args.json:
+        payload = {
+            "runtime": args.runtime,
+            "dry_run": bool(args.dry_run),
+            "passed": all_passed,
+            "total": len(grades),
+            "passed_count": sum(1 for g in grades if g.passed),
+            "results_dir": str(pathlib.Path(args.results_dir).expanduser().resolve()) if args.results_dir else None,
+            "report_path": report_path,
+            "grades": [g.to_dict() for g in grades],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        passed_cnt = sum(1 for g in grades if g.passed)
+        lines = [
+            f"Conformance Run — runtime={args.runtime} ({passed_cnt}/{len(grades)} passed)"
+        ]
+        for g in grades:
+            lines.append(f"  - {g.scenario_id}: {g.status.upper()} | {g.notes} ({g.sandbox_dir})")
+        if report_path:
+            lines.append(f"Parity report written to: {report_path}")
+        print("\n".join(lines))
+    return 0 if all_passed else 1
+
+
+def _cmd_conformance_report(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).resolve()
+    res_dir = (
+        pathlib.Path(args.results).expanduser().resolve()
+        if args.results
+        else (state_dir(root) / "conformance")
+    )
+    grades = conformance_core.load_conformance_results(res_dir)
+    out_p = pathlib.Path(args.out).expanduser().resolve() if args.out else None
+    markdown = conformance_core.render_parity_report(
+        grades,
+        out_path=out_p,
+        title=args.title,
+    )
+    if args.json:
+        payload = {
+            "results_dir": str(res_dir),
+            "grade_count": len(grades),
+            "runtimes": sorted({g.runtime for g in grades}),
+            "out_path": str(out_p) if out_p is not None else None,
+            "markdown": markdown,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif out_p is not None:
+        print(f"Conformance parity report ({len(grades)} grade(s)) written to: {out_p}")
+    else:
+        print(markdown, end="")
+    return 0
+
+
+def cmd_conformance(args: argparse.Namespace) -> int:
+    subcmd = args.conformance_command
+    if subcmd == "init-sandbox":
+        return _cmd_conformance_init_sandbox(args)
+    if subcmd == "grade":
+        return _cmd_conformance_grade(args)
+    if subcmd == "run":
+        return _cmd_conformance_run(args)
+    if subcmd == "report":
+        return _cmd_conformance_report(args)
+    print(f"Unknown conformance subcommand: {subcmd}", file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=CLI_CMD,
@@ -7767,6 +8225,83 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("migrate-tasks", help="Import legacy tasks.json + state.json into docs/tasks/*.md (lossless)")
     p_sb = sub.add_parser("session-brief", help="One-line low-token harness snapshot for session hooks")
     p_sb.add_argument("--runtime", "--ecosystem", dest="runtime", default=None)
+
+    p_sess = sub.add_parser("session", help="Runtime Capability Handshake menu registration and empirical model telemetry")
+    sess_sub = p_sess.add_subparsers(dest="session_command", required=True)
+
+    p_sess_reg = sess_sub.add_parser(
+        "register-menu",
+        help="Register an ephemeral runtime capability menu (<state_dir>/runtime-menu-<runtime>.json)",
+    )
+    p_sess_reg.add_argument("--runtime", required=True, help="Runtime identifier (e.g. claude_code, antigravity, codex, generic)")
+    p_sess_reg.add_argument("--file", default=None, help="Path to a JSON file defining the runtime menu")
+    p_sess_reg.add_argument("--json-data", default=None, help="Inline JSON string defining the runtime menu")
+    p_sess_reg.add_argument("--session-model", default=None, help="Current parent session model identifier")
+    p_sess_reg.add_argument("--session-class", choices=list(cap.MODEL_CLASSES), default=None,
+                            help="Current parent session model class: economy, standard, or frontier")
+    p_sess_reg.add_argument("--session-effort", choices=list(cap.EFFORT_LEVELS), default=None,
+                            help="Current parent session reasoning effort: low, medium, or high")
+    p_sess_reg.add_argument("--can-override-effort", dest="can_override_effort", action="store_true", default=None,
+                            help="Advertise that this runtime can override reasoning effort on subagent dispatch")
+    p_sess_reg.add_argument("--no-override-effort", dest="can_override_effort", action="store_false",
+                            help="Advertise that this runtime cannot override reasoning effort per dispatch")
+    p_sess_reg.add_argument("--selector", action="append", default=[],
+                            help="Register selector formatted as <name>:<class>[:<effort>] or 'inherit' (repeatable)")
+    p_sess_reg.add_argument("--json", action="store_true", help="Output structured JSON result")
+
+    p_sess_show = sess_sub.add_parser("show-menu", help="Display registered runtime capability menu(s) from <state_dir>")
+    p_sess_show.add_argument("--runtime", default=None, help="Filter by runtime identifier (default: show all registered menus)")
+    p_sess_show.add_argument("--json", action="store_true", help="Output structured JSON menu payload")
+
+    p_sess_ins = sess_sub.add_parser(
+        "model-insights",
+        help="Read-only empirical success/failure/escalation telemetry per selector and capability level",
+    )
+    p_sess_ins.add_argument("--min-samples", type=int, default=3,
+                            help="Minimum outcomes before emitting reclassification recommendations (default: 3)")
+    p_sess_ins.add_argument("--failure-threshold", type=float, default=0.5,
+                            help="Failure rate threshold (0.0-1.0) for downgrade proposals (default: 0.5)")
+    p_sess_ins.add_argument("--runtime", default=None, help="Optional runtime whose registered menu enriches model_class")
+    p_sess_ins.add_argument("--json", action="store_true", help="Output structured JSON telemetry report")
+
+    p_conf = sub.add_parser("conformance", help="Vendor-agnostic conformance suite (C1-C6), objective grader, and parity report")
+    conf_sub = p_conf.add_subparsers(dest="conformance_command", required=True)
+
+    p_conf_init = conf_sub.add_parser("init-sandbox", help="Initialize a disposable conformance sandbox for scenario C1..C6")
+    p_conf_init.add_argument("scenario_id", type=str.upper, choices=list(conformance_core.SCENARIO_IDS),
+                             help="Conformance scenario ID: C1, C2, C3, C4, C5, or C6")
+    p_conf_init.add_argument("--dir", default=None, help="Optional target directory for the sandbox")
+    p_conf_init.add_argument("--stealth-profile", choices=["in-repo-untracked", "external-home"],
+                             default="in-repo-untracked", help="Stealth storage profile for C4 (default: in-repo-untracked)")
+    p_conf_init.add_argument("--json", action="store_true", help="Output structured JSON sandbox metadata")
+
+    p_conf_grade = conf_sub.add_parser("grade", help="Objectively grade an executed conformance sandbox (C1..C6)")
+    p_conf_grade.add_argument("sandbox_dir", help="Path to the conformance sandbox directory (or inner repo directory)")
+    p_conf_grade.add_argument("--scenario", type=str.upper, choices=list(conformance_core.SCENARIO_IDS), default=None,
+                              help="Override scenario ID (auto-detected from sandbox-meta.json when omitted)")
+    p_conf_grade.add_argument("--runtime", default="generic", help="Runtime identifier recorded in the grade report")
+    p_conf_grade.add_argument("--telemetry", action="append", default=[],
+                              help="Optional transcript/runner telemetry file or directory (repeatable)")
+    p_conf_grade.add_argument("--json", action="store_true", help="Output structured JSON grade report")
+
+    p_conf_run = conf_sub.add_parser("run", help="Run conformance scenarios C1..C6 headlessly or in --dry-run mode")
+    p_conf_run.add_argument("--runtime", required=True, help="Runtime identifier being evaluated")
+    p_conf_run.add_argument("--scenarios", default=",".join(conformance_core.SCENARIO_IDS),
+                            help="Comma-separated scenario IDs (default: C1,C2,C3,C4,C5,C6)")
+    p_conf_run.add_argument("--driver-cmd", default=None,
+                            help="Headless driver command template ({sandbox_dir}, {repo_dir}, {scenario_id}, {runtime}, {prompt})")
+    p_conf_run.add_argument("--results-dir", default=None, help="Directory to persist per-scenario grade JSON files")
+    p_conf_run.add_argument("--sandboxes-root", default=None, help="Optional root directory for generated sandboxes")
+    p_conf_run.add_argument("--out", default=None, help="Optional path to write Markdown parity report")
+    p_conf_run.add_argument("--timeout", type=int, default=300, help="Per-scenario driver timeout in seconds (default: 300)")
+    p_conf_run.add_argument("--dry-run", action="store_true", help="Initialize sandboxes without running a driver or grading")
+    p_conf_run.add_argument("--json", action="store_true", help="Output structured JSON run report")
+
+    p_conf_rep = conf_sub.add_parser("report", help="Render a Markdown parity matrix from persisted conformance grade JSON files")
+    p_conf_rep.add_argument("--results", default=None, help="Directory containing grade JSON files (default: <state_dir>/conformance)")
+    p_conf_rep.add_argument("--out", default=None, help="Optional output path for Markdown conformance-report.md")
+    p_conf_rep.add_argument("--title", default="Agent Harness Conformance & Parity Report", help="Report title")
+    p_conf_rep.add_argument("--json", action="store_true", help="Output structured JSON report summary")
     p_exec = sub.add_parser("exec", help="Run a long command with automatic background lease heartbeats")
     p_exec.add_argument("task_id")
     p_exec.add_argument("--agent", required=True)
@@ -7841,6 +8376,8 @@ def main(argv: list[str] | None = None) -> int:
         "install-hooks": cmd_install_hooks,
         "migrate-tasks": cmd_migrate_tasks,
         "session-brief": cmd_session_brief,
+        "session": cmd_session,
+        "conformance": cmd_conformance,
         "exec": cmd_exec,
         "reserve-wave": cmd_reserve_wave,
         "run-task": cmd_run_task,
