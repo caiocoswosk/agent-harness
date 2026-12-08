@@ -26,13 +26,13 @@ Zero third-party Python dependencies — install once globally with `uv`, `pipx`
 
 ```bash
 # Using uv (recommended)
-uv tool install git+https://github.com/<OWNER>/agent-harness.git
+uv tool install git+https://github.com/caiocoswosk/agent-harness.git
 
 # Using pipx
-pipx install git+https://github.com/<OWNER>/agent-harness.git
+pipx install git+https://github.com/caiocoswosk/agent-harness.git
 
 # Using pip
-pip install git+https://github.com/<OWNER>/agent-harness.git
+pip install git+https://github.com/caiocoswosk/agent-harness.git
 ```
 
 Verify installation:

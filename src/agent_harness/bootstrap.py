@@ -919,7 +919,7 @@ def bootstrap_project(
         "CLI_CMD": resolved_cli,
         "PROTECTED_BRANCH": resolved_branch,
         "HARNESS_REF": harness_ref,
-        "GITHUB_REPO": (github_repo or "OWNER/agent-harness").strip(),
+        "GITHUB_REPO": (github_repo or "caiocoswosk/agent-harness").strip(),
     }
 
     # 1. Canonical config.json v2 (in layout.harness_home)
