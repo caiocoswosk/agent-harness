@@ -525,16 +525,19 @@ agent-harness exec <task_id> --agent <id> [--interval <sec>] [--cwd <dir>] -- <c
 
 ### `verify`
 
-Lock execution to the task worktree, validate committed and uncommitted changes against `owned_paths`, run every command in `verify_commands` (and/or external CI workflows in `ci` or `hybrid` mode via `CiProvider`), and write an HMAC-SHA256 verification receipt bound to `head_sha`, `tree_sha`, and optional `ci_evidence`.
+Lock execution to the task worktree, validate committed and uncommitted changes against `owned_paths`, run every command in `verify_commands` (and/or external CI workflows in `ci` or `hybrid` mode via `CiProvider`), and write an HMAC-SHA256 verification receipt bound to `head_sha`, `tree_sha`, and optional `ci_evidence` (`<state_dir>/receipts/<ID>-attempt-<N>.json`). Effective mode and workflow settings resolve in order: CLI flags > active workflow stage `verification` block > `<harness_home>/config.json` `verification` block. See [PR Delivery & Hybrid/CI Verification](../guides/pr-and-ci-verification.md#3-verification-modes-local-ci-hybrid--ci_evidence) and [`VerificationReceipt` Schema](./schemas.md#9-verificationreceipt-with-ci_evidence).
 
 ```bash
 agent-harness verify <task_id> --agent <id> [--cwd <dir>] [--cmd-timeout <sec>] [--keep-going] [--mode local|ci|hybrid] [--ci-workflow <name> ...] [--ci-provider <uri>] [--push]
 ```
 
-- `--mode <local|ci|hybrid>`: Verification mode (`local` runs local commands only; `ci` verifies remote CI runs bound to exact `head_sha`; `hybrid` runs local commands first and invokes CI only when local passes).
+- `--cwd <dir>`: Working directory assertion; must resolve to the assigned task worktree (or repo root in `--no-worktree` mode), otherwise rejected with exit `3` (`CWD_LOCKED`).
+- `--cmd-timeout <sec>`: Per-command timeout in seconds for local `verify_commands` (default: `300`).
+- `--keep-going`: Continue running remaining `verify_commands` after a failure instead of stopping at the first non-zero exit code.
+- `--mode <local|ci|hybrid>`: Verification mode (`local` runs local commands only; `ci` verifies remote CI runs bound to exact `head_sha`; `hybrid` runs local commands first and invokes CI only when local passes). In `ci` and `hybrid` modes, uncommitted changes cause exit `3` (`DIRTY_WORKTREE`).
 - `--ci-workflow <name>` (repeatable): CI workflow name or filename to require in `ci`/`hybrid` mode.
-- `--ci-provider <uri>`: Override `CiProvider` URI (default: `github://`; env: `HARNESS_CI`).
-- `--push`: Push the task branch before checking CI (never pushes unless explicitly requested or configured).
+- `--ci-provider <uri>`: Override `CiProvider` URI (`github://...` or `plugin://...`; default: `github://`; env: `HARNESS_CI`).
+- `--push`: Push the task branch before checking CI (never pushes unless explicitly requested or configured via `verification.push`).
 
 ### `complete`
 
@@ -558,39 +561,39 @@ agent-harness fail <task_id> --agent <id> --reason <str> [--error-sig <sig>] [--
 
 ### `deliver`
 
-Deliver a verified task branch according to an explicit delivery strategy (`local-merge`, `pull-request`, or `branch-only`) resolved from CLI flags, the active workflow's delivery block, or project `config.json` (never silently inventing an unspecified strategy). Validates the HMAC receipt (including `ci_evidence` when present), `head_sha`/`tree_sha` binding, and `owned_paths` boundaries before delivery.
+Deliver a verified task branch according to an explicit delivery strategy (`local-merge`, `pull-request`, or `branch-only`) resolved in strict precedence: CLI flags > active workflow stage `delivery` block > project `config.json` `delivery` block (exits `2` with `STRATEGY_REQUIRED` if unset everywhere — never silently invents a hidden strategy). Validates deliverable status (`done` or `verified`, plus `awaiting_review`/`pr_open` when updating a PR), clean worktree, HMAC receipt (`head_sha`/`tree_sha` binding and `ci_evidence` when present), and `owned_paths` boundaries before delivery; automatically enables stealth scrubbing when `storage.profile` is stealth or `storage.trailers != "commit"`. See [PR Delivery & Hybrid/CI Verification](../guides/pr-and-ci-verification.md) and [Delivery & Verification Config Schema](./schemas.md#10-delivery--verification-configuration).
 
 ```bash
 agent-harness deliver <task_id> [--strategy local-merge|pull-request|branch-only] [OPTIONS]
 ```
 
-- `--strategy <local-merge|pull-request|branch-only>`: Explicit delivery strategy (`local-merge` delegates to the atomic `--no-ff` merge flow; `pull-request` opens/updates a PR via `DeliveryProvider` and transitions status to `awaiting_review`/`pr_open`; `branch-only` marks the task `delivered`).
-- `--base <branch>`: Target base branch for a pull request or local merge (alias: `--into`).
+- `--strategy <local-merge|pull-request|branch-only>`: Explicit delivery strategy (`local-merge` delegates to the atomic `--no-ff` merge flow; `pull-request` opens/updates a PR via `DeliveryProvider` and transitions status to `awaiting_review`, `pr_open` if `--draft`, or `merged` if `merge_owner: harness`; `branch-only` pushes if enabled and marks the task `delivered`).
+- `--base <branch>`: Target base branch for a pull request or local merge (alias: `--into`; defaults to `delivery.base_branch` or `governance.protected_branch`, or `task/<parent>` when `stacked_pr` resolves a single unmerged parent).
 - `--into <branch>`: Alias for `--base` when using `local-merge`.
-- `--stacked`: Shortcut for `--dependent-policy stacked_pr` (targets an unmerged parent dependency's `task/<parent>` branch).
-- `--merge-owner <human|harness|auto>`: Pull request merge ownership (`human`, `harness`, or `auto`).
+- `--stacked`: Shortcut for `--dependent-policy stacked_pr` (targets an unmerged parent dependency's `task/<parent>` branch; fails with `AMBIGUOUS_STACK_BASE` if multiple unmerged parents exist without explicit `--base`).
+- `--merge-owner <human|harness|auto>`: Pull request merge ownership (`human` awaits review; `harness` runs `gh pr merge` immediately; `auto` enables `gh pr merge --auto`).
 - `--dependent-policy <wait_for_merge|stacked_pr>`: Control whether dependent tasks wait for parent merge (`wait_for_merge`) or unlock on `awaiting_review`/`pr_open`/`verified` (`stacked_pr`).
-- `--delivery-provider <uri>`: Override `DeliveryProvider` URI (default: `github://`; env: `HARNESS_DELIVERY`).
-- `--trailer "<Key: value>"` (repeatable): Extra trailer appended to merge commits or non-stealth PR bodies (automatically scrubbed in stealth profiles).
+- `--delivery-provider <uri>`: Override `DeliveryProvider` URI (`github://...` or `plugin://...`; default: `github://`; env: `HARNESS_DELIVERY`).
+- `--trailer "<Key: value>"` (repeatable): Extra trailer appended to merge commits or non-stealth PR bodies (automatically omitted/scrubbed in stealth profiles).
 - `--draft`: Open the pull request in draft state (`pr_open`).
-- `--push` / `--no-push`: Explicitly enable or skip pushing the branch before delivery.
-- `--dry-run`: Preview delivery actions without modifying Git, pull requests, state, or board files.
+- `--push` / `--no-push`: Explicitly enable or skip pushing the branch before delivery (respects `local-only` lease sync when unset).
+- `--dry-run`: Preview delivery actions and resolved policy JSON without modifying Git, pull requests, state, or board files.
 - `--keep-branch`: Keep `task/<id>` after `local-merge`.
 
 ### `sync`
 
-Synchronize open pull-request deliveries (`awaiting_review` / `pr_open`) via `DeliveryProvider`, transitioning merged PRs to `merged` across board and state, recording `TASK_MERGED` events, unlocking waiting dependents, and cleaning up completed worktrees.
+Synchronize open pull-request deliveries (`awaiting_review`, `pr_open`, or non-terminal tasks carrying `pr_number`/`pr_url`) via `DeliveryProvider` (`sync_status()`). Transitions remotely merged PRs to `merged` across `state.json` and board frontmatter (`status`, `delivery_status`, `merge_commit`), appends `TASK_MERGED` events, unlocks waiting dependents, recomputes `ready_wave`, and cleans up completed task worktrees (`git worktree prune`). Exits `0` on success, `1` on provider sync error, or `2` on invalid provider URI. See [Remote PR Sync](../guides/pr-and-ci-verification.md#4-remote-pr-sync-agent-harness-sync).
 
 ```bash
 agent-harness sync [--delivery-provider <uri>] [--json]
 ```
 
-- `--delivery-provider <uri>`: Override `DeliveryProvider` URI (default: `github://`; env: `HARNESS_DELIVERY`).
+- `--delivery-provider <uri>`: Override `DeliveryProvider` URI (`github://...` or `plugin://...`; default: `github://`; env: `HARNESS_DELIVERY`).
 - `--json`: Output structured JSON sync report (`synced`, `merged_tasks`, `unlocked_dependents`, `cleaned_worktrees`, `ready_wave`, `transitions`).
 
 ### `merge`
 
-Backwards-compatible alias for `deliver --strategy local-merge`. Merges a `done` task branch into the protected branch with `--no-ff`, folding `status: merged` and `merge_commit` into `<ID>.md` and recording verification proof according to `storage.trailers` (`commit`, `git-notes`, or `external-ledger`).
+Backwards-compatible alias for `deliver --strategy local-merge`. Merges a `done` task branch into the protected branch with `--no-ff`, folding `status: merged` and `merge_commit` into `<ID>.md` and recording verification proof according to `storage.trailers` (`commit`, `git-notes`, or `external-ledger`). See [PR Delivery & Hybrid/CI Verification](../guides/pr-and-ci-verification.md#1-explicit-delivery-strategies-zero-silent-defaults).
 
 ```bash
 agent-harness merge <task_id> [--into <branch>] [--trailer "<Key: value>"] [--dry-run] [--keep-branch]
