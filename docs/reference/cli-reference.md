@@ -60,8 +60,8 @@ agent-harness [GLOBAL OPTIONS] <command> [COMMAND OPTIONS]
 | `HARNESS_RUNTIME` | Default runtime identifier for headless runners (`run-task`, `run-wave`). |
 | `HARNESS_RUNNER_CMD` | Headless runner command executed by `run-task` and `run-wave`. |
 | `HARNESS_RUNNER_PROFILE` | Named runner profile from `local.json` (`runner.profiles.<name>`). |
-| `XDG_CONFIG_HOME` | Base directory for `agent-harness/projects.json` (default: `~/.config`). |
-| `XDG_DATA_HOME` | Base directory for `external-home` project storage (default: `~/.local/share`). |
+| `XDG_CONFIG_HOME` | Base directory for `agent-harness/projects.json` and `agent-harness/workspaces.json` (default: `~/.config`). |
+| `XDG_DATA_HOME` | Base directory for `external-home` project storage and virtual workspaces (`agent-harness/workspaces/<name>/`) (default: `~/.local/share`). |
 
 ---
 
@@ -341,6 +341,8 @@ agent-harness add-task --title <str> --plan-doc <path> --owned <glob> --verify <
 - `--kind <feature|fix|hotfix|ops|chore>`: Task kind (default: `feature`).
 - `--request <str>`: Verbatim user request for traceability.
 - `--readonly <glob>` (repeatable): Read-only context path pattern.
+- `--repo <alias>`: Target repository alias for multi-repo workspaces (scopes `owned_paths` conflict detection to `(repo, path)` and persists `repo:` in task frontmatter).
+- `--cross-repo-ref <repo@ref:path>` (repeatable): Strictly versioned cross-repo file reference validated against `<repo>@<ref>:<path>` syntax (persisted in `cross_repo_refs:` frontmatter).
 - `--exclusive-resource <tag>` (repeatable): Exclusive resource lock tag.
 - `--timeout-sec <int>`: Hard task timeout in seconds.
 - `--max-iterations <int>`: Maximum worker iterations.
@@ -348,7 +350,7 @@ agent-harness add-task --title <str> --plan-doc <path> --owned <glob> --verify <
 
 ### `validate-plan`
 
-Validate task DAG acyclicity, capability routing, and parallel `owned_paths` safety.
+Validate task DAG acyclicity, capability routing, `<repo>@<ref>:<path>` syntax on `cross_repo_refs`, and repo-scoped `(repo, path)` parallel `owned_paths` safety (identical paths in different repos do not collide).
 
 ```bash
 agent-harness validate-plan
@@ -507,6 +509,85 @@ agent-harness deps gc [--dry-run] [--json]
 - `--dry-run`: Preview snapshots that would be removed and bytes that would be freed without deleting anything.
 - `--json`: Output structured JSON report (`deps_dir`, `dry_run`, `kept`, `removed`, `kept_count`, `removed_count`, `freed_bytes`).
 
+---
+
+## Multi-Repo Workspace & Versioned Reference Commands
+
+See [Multi-Repo Workspaces](../guides/multi-repo-workspaces.md) and [ADR 0005](../adr/0005-multi-repo-without-control-plane-repo.md).
+
+### `workspace`
+
+Manage multi-repo workspaces (parent-folder or virtual) without creating any extra control-plane Git repository.
+
+#### `workspace create`
+
+Create a parent-folder workspace (`<dir>/.harness/workspace.json`, rejecting any Git repo root with `WORKSPACE_IS_GIT_REPO`) or a virtual workspace (`<xdg_data>/agent-harness/workspaces/<name>/workspace.json`, indexed in `<xdg_config>/agent-harness/workspaces.json`).
+
+```bash
+agent-harness workspace create <name> [--dir <path> | --virtual] [--repo <alias>=<path> ...] [--docs-dir <path>] [--json]
+```
+
+- `<name>`: Workspace display name.
+- `--dir <path>`: Parent directory for a parent-folder workspace (mutually exclusive with `--virtual`; must not be a Git repo).
+- `--virtual`: Create a virtual workspace under XDG data/config directories for repositories scattered across the filesystem.
+- `--repo <alias>=<path>` (repeatable): Attach one or more initial Git repositories.
+- `--docs-dir <path>`: Custom shared documentation directory.
+- `--json`: Output structured JSON workspace definition (`created`, `name`, `mode`, `workspace_root`, `config_path`, `docs_dir`, `repos`).
+
+#### `workspace attach`
+
+Attach or update a Git repository alias inside an existing workspace.
+
+```bash
+agent-harness workspace attach <alias> <path> [--workspace <name|path>] [--branch <default_branch>] [--profile <storage_profile>] [--json]
+```
+
+- `<alias>`: Repository alias (e.g., `payments-service`, `bff-api`, `web-frontend`).
+- `<path>`: Path to an existing Git repository.
+- `--workspace <name|path>`: Explicit workspace name, directory, or `workspace.json` path (default: auto-discover from cwd / `--root`).
+- `--branch <default_branch>`: Override auto-detected default branch.
+- `--profile <storage_profile>`: Override auto-detected storage profile (`in-repo-tracked`, `in-repo-hidden`, `in-repo-untracked`, `external-docs`, `external-home`).
+- `--json`: Output structured JSON attachment result (`attached`, `repo`, `workspace`).
+
+#### `workspace status`
+
+Inspect every attached repository's checked-out branch, `HEAD` SHA, clean/dirty file count, remote divergence (`behind_origin` / `ahead_origin`), and detected storage/stealth profile.
+
+```bash
+agent-harness workspace status [--workspace <name|path>] [--json]
+```
+
+- `--workspace <name|path>`: Explicit workspace name or path (default: auto-discover).
+- `--json`: Output structured JSON status report (`name`, `mode`, `repo_count`, `clean_repos`, `dirty_repos`, `missing_repos`, `repos`).
+
+#### `workspace audit`
+
+Run a consolidated multi-repo health and invariant audit checking that the workspace root is NOT a Git repository (`WORKSPACE_ROOT_IS_GIT_REPO`), verifying all attached repositories exist and are valid Git repos, flagging duplicate paths, dirty trees, and remote lag, and reporting any cross-repo drift findings. Exits `0` when clean (`ok: true`) or `1` when error/drift findings are present.
+
+```bash
+agent-harness workspace audit [--workspace <name|path>] [--json]
+```
+
+- `--workspace <name|path>`: Explicit workspace name or path (default: auto-discover).
+- `--json`: Output structured JSON audit report (`ok`, `workspace_root_is_git_repo`, `findings`, `drift_findings`, `errors_count`, `warnings_count`, `drift_count`).
+
+### `ref`
+
+Resolve strictly versioned cross-repo file references (`<repo>@<ref>:<path>`).
+
+#### `ref resolve`
+
+Resolve a strictly versioned `<repo>@<ref>:<path>` reference to an exact commit SHA (preferring the latest passing task verification receipt `head_sha` for `task/<id>` refs, otherwise Git branch/tag/SHA), read exact file contents via `git show <sha>:<path>` immune to the target repository's checked-out working tree branch, warn if behind `origin/<ref>`, and optionally materialize an immutable read-only (`0444`) snapshot under `<state_dir>/cross-refs/`. Unversioned references are rejected with exit code `2`.
+
+```bash
+agent-harness ref resolve <repo@ref:path> [--workspace <name|path>] [--materialize] [--json]
+```
+
+- `<repo@ref:path>`: Strictly versioned cross-repo file reference (e.g., `bff-api@main:src/routes/checkout.ts` or `bff-api@task/t02:openapi.yaml`).
+- `--workspace <name|path>`: Explicit workspace name or path (default: auto-discover).
+- `--materialize`: Write a read-only (`0444`) snapshot under `<state_dir>/cross-refs/` and return `snapshot_path`.
+- `--json`: Output structured JSON resolution payload (`raw`, `repo`, `ref`, `path`, `resolved_sha`, `resolved_from`, `content`, `content_sha256`, `checked_out_branch`, `snapshot_path`, `behind_origin`, `behind_count`, `warnings`).
+
 ### `heartbeat`
 
 Renew lease TTL, optionally increment the iteration counter, and evaluate repeated-error loop detection.
@@ -561,7 +642,7 @@ agent-harness fail <task_id> --agent <id> --reason <str> [--error-sig <sig>] [--
 
 ### `deliver`
 
-Deliver a verified task branch according to an explicit delivery strategy (`local-merge`, `pull-request`, or `branch-only`) resolved in strict precedence: CLI flags > active workflow stage `delivery` block > project `config.json` `delivery` block (exits `2` with `STRATEGY_REQUIRED` if unset everywhere — never silently invents a hidden strategy). Validates deliverable status (`done` or `verified`, plus `awaiting_review`/`pr_open` when updating a PR), clean worktree, HMAC receipt (`head_sha`/`tree_sha` binding and `ci_evidence` when present), and `owned_paths` boundaries before delivery; automatically enables stealth scrubbing when `storage.profile` is stealth or `storage.trailers != "commit"`. See [PR Delivery & Hybrid/CI Verification](../guides/pr-and-ci-verification.md) and [Delivery & Verification Config Schema](./schemas.md#10-delivery--verification-configuration).
+Deliver a verified task branch according to an explicit delivery strategy (`local-merge`, `pull-request`, or `branch-only`) resolved in strict precedence: CLI flags > active workflow stage `delivery` block > project `config.json` `delivery` block (exits `2` with `STRATEGY_REQUIRED` if unset everywhere — never silently invents a hidden strategy). Validates deliverable status (`done` or `verified`, plus `awaiting_review`/`pr_open` when updating a PR), clean worktree, HMAC receipt (`head_sha`/`tree_sha` binding and `ci_evidence` when present), and `owned_paths` boundaries before delivery; automatically enables stealth scrubbing when `storage.profile` is stealth or `storage.trailers != "commit"`; and automatically injects coordinated **Related Pull Requests** cross-links + topological merge order (`build_coordinated_pr_links`, stealth-safe) when delivering PRs for multi-repo or sibling-PR tasks. See [PR Delivery & Hybrid/CI Verification](../guides/pr-and-ci-verification.md), [Multi-Repo Workspaces](../guides/multi-repo-workspaces.md), and [Delivery & Verification Config Schema](./schemas.md#10-delivery--verification-configuration).
 
 ```bash
 agent-harness deliver <task_id> [--strategy local-merge|pull-request|branch-only] [OPTIONS]

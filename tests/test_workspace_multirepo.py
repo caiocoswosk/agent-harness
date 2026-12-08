@@ -15,11 +15,17 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from agent_harness.core.layout import default_config_for_profile, git_common_dir_for
 from agent_harness.core.ports import TaskSpec, TaskStatus, VerificationReceipt
+from agent_harness.providers.markdown_board import (
+    MarkdownBoardProvider,
+    parse_task_markdown,
+    serialize_task_markdown,
+)
 from agent_harness.core.workspace import (
     CrossRepoRef,
     DriftFinding,
@@ -824,6 +830,545 @@ class TestWorkspaceMultirepo(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             drift.severity = "warning"  # type: ignore[misc]
         self.assertEqual(DriftFinding.from_dict(drift.to_dict()), drift)
+
+
+_REPO_SRC = str(pathlib.Path(__file__).resolve().parents[1] / "src")
+
+
+class TestWorkspaceMultirepoCLI(unittest.TestCase):
+    """End-to-end CLI tests for workspace, ref, add-task, repo-scoped ownership, and coordinated PRs."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name).resolve()
+        self.xdg_config = self.root / "xdg-config"
+        self.xdg_data = self.root / "xdg-data"
+        self.fake_home = self.root / "fake-home"
+        self.xdg_config.mkdir()
+        self.xdg_data.mkdir()
+        self.fake_home.mkdir()
+
+    def tearDown(self) -> None:
+        for path in self.root.rglob("*"):
+            try:
+                if path.is_file() and not os.access(path, os.W_OK):
+                    path.chmod(0o644)
+            except OSError:
+                pass
+        self._tmp.cleanup()
+
+    def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env["HOME"] = str(self.fake_home)
+        env["XDG_CONFIG_HOME"] = str(self.xdg_config)
+        env["XDG_DATA_HOME"] = str(self.xdg_data)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing_pp}" if existing_pp else _REPO_SRC
+        for key in (
+            "HARNESS_STATE_DIR",
+            "HARNESS_BOARD",
+            "HARNESS_COORDINATOR",
+            "HARNESS_DELIVERY",
+            "HARNESS_CI",
+            "HARNESS_SESSION",
+            "HARNESS_SESSION_MODEL",
+            "HARNESS_SESSION_EFFORT",
+        ):
+            env.pop(key, None)
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_cli(
+        self,
+        *args: str,
+        cwd: pathlib.Path | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "agent_harness.cli", *args],
+            cwd=str(cwd or self.root),
+            env=self._base_env(extra_env),
+            capture_output=True,
+            text=True,
+        )
+
+    def _bootstrap_task_repo(self, repo_dir: pathlib.Path, *, stealth: bool = False) -> pathlib.Path:
+        _init_git_repo(
+            repo_dir,
+            files={
+                "README.md": "# Demo\n",
+                "docs/plans/multi.md": "# Multi-Repo Plan\n",
+                "src/index.ts": "export const initial = true;\n",
+            },
+            branch="main",
+        )
+        cfg = default_config_for_profile(repo_dir, "in-repo-tracked")
+        if stealth:
+            cfg["storage"]["trailers"] = "external-ledger"
+        cfg["delivery"] = {
+            "strategy": "pull-request",
+            "merge_owner": "human",
+            "dependent_policy": "wait_for_merge",
+            "base_branch": "main",
+            "push": False,
+        }
+        (repo_dir / ".harness").mkdir(parents=True, exist_ok=True)
+        (repo_dir / ".harness" / "config.json").write_text(
+            json.dumps(cfg, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "docs" / "tasks").mkdir(parents=True, exist_ok=True)
+        _git(repo_dir, "add", "-A")
+        _git(repo_dir, "commit", "-m", "Configure harness")
+        return repo_dir
+
+    def _write_mock_delivery_plugin(self, plugin_dir: pathlib.Path, module_name: str) -> str:
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        record_file = plugin_dir / f"{module_name}_records.json"
+        code = "\n".join(
+            [
+                "import json, pathlib",
+                "from agent_harness.core.ports import DeliveryResult",
+                "",
+                "class MockMultiRepoDeliveryProvider:",
+                "    def __init__(self, record_path):",
+                "        self.record_path = pathlib.Path(record_path)",
+                "    @classmethod",
+                "    def from_uri(cls, uri, *, root=None):",
+                "        return cls(uri.params['record'])",
+                "    def deliver(self, task, *, branch, base_branch='main', title='', body='', strategy='pull-request', merge_owner='human', stealth=False, dry_run=False, metadata=None):",
+                "        records = json.loads(self.record_path.read_text(encoding='utf-8')) if self.record_path.exists() else []",
+                "        pr_num = 200 + len(records) + 1",
+                "        repo_slug = task.repo or 'repo'",
+                "        pr_url = f'https://github.com/acme/{repo_slug}/pull/{pr_num}'",
+                "        records.append({'task_id': task.id, 'repo': task.repo, 'branch': branch, 'base_branch': base_branch, 'title': title, 'body': body, 'stealth': stealth, 'pr_number': pr_num, 'pr_url': pr_url})",
+                "        if not dry_run:",
+                "            self.record_path.write_text(json.dumps(records, indent=2), encoding='utf-8')",
+                "        return DeliveryResult(strategy='pull-request', task_id=task.id, branch=branch, merged=False, pr_number=pr_num, pr_url=pr_url, status='awaiting_review', details={'body': body, 'title': title, 'stealth': stealth})",
+                "    def sync_status(self, task, *, branch, pr_number=None, pr_url=''):",
+                "        return DeliveryResult(strategy='pull-request', task_id=task.id, branch=branch, merged=False, pr_number=pr_number, pr_url=pr_url, status='awaiting_review')",
+            ]
+        )
+        (plugin_dir / f"{module_name}.py").write_text(code + "\n", encoding="utf-8")
+        return f"plugin://{module_name}:MockMultiRepoDeliveryProvider?record={record_file}"
+
+    # ------------------------------------------------------------------
+    # 1. MarkdownBoard frontmatter roundtrip & v1 byte-compatibility
+    # ------------------------------------------------------------------
+
+    def test_markdown_board_repo_and_cross_repo_refs_roundtrip_and_v1_compat(self) -> None:
+        v1_task = TaskSpec(
+            id="T01",
+            title="Plain single-repo task",
+            phase="phase-1",
+            owned_paths=("src/app.py",),
+            verify_commands=("true",),
+            dod=("works",),
+        )
+        v1_md = serialize_task_markdown(v1_task)
+        self.assertNotIn("repo:", v1_md)
+        self.assertNotIn("cross_repo_refs:", v1_md)
+        self.assertEqual(parse_task_markdown(v1_md), v1_task)
+
+        v2_task = TaskSpec(
+            id="T02",
+            title="Cross-repo frontend task",
+            phase="phase-e",
+            owned_paths=("src/index.ts",),
+            verify_commands=("npm test",),
+            dod=("renders Pix option",),
+            repo="web-frontend",
+            cross_repo_refs=(
+                "payments-service@main:openapi.yaml",
+                "bff-api@task/t01:src/routes/checkout.ts",
+            ),
+        )
+        board = MarkdownBoardProvider(self.root / "board-tasks", create_dir=True)
+        board.save_task(v2_task)
+        raw_md = board.task_path("T02").read_text(encoding="utf-8")
+        self.assertIn("repo: web-frontend", raw_md)
+        self.assertIn("cross_repo_refs:", raw_md)
+        self.assertIn("payments-service@main:openapi.yaml", raw_md)
+        self.assertIn("bff-api@task/t01:src/routes/checkout.ts", raw_md)
+
+        loaded = board.get_task("T02")
+        self.assertEqual(loaded, v2_task)
+
+        # Also accept hand-authored unquoted YAML sequence items cleanly.
+        unquoted = raw_md.replace('"payments-service@main:openapi.yaml"', "payments-service@main:openapi.yaml")
+        self.assertEqual(parse_task_markdown(unquoted), v2_task)
+
+    # ------------------------------------------------------------------
+    # 2. CLI: workspace create / attach / status / audit
+    # ------------------------------------------------------------------
+
+    def test_cli_workspace_create_attach_status_audit_parent_and_virtual(self) -> None:
+        parent = self.root / "platform-dir"
+        parent.mkdir()
+        api_repo = parent / "bff-api"
+        web_repo = parent / "web-frontend"
+        _init_git_repo(api_repo, files={"openapi.yaml": "openapi: 3.1.0\n"})
+        _init_git_repo(web_repo, files={"src/index.ts": "export const ui = 1;\n"})
+
+        # Create parent-folder workspace with initial --repo and custom --docs-dir
+        docs_dir = parent / "shared-docs"
+        res_create = self._run_cli(
+            "workspace", "create", "my-platform",
+            "--dir", str(parent),
+            "--repo", f"bff-api={api_repo}",
+            "--docs-dir", str(docs_dir),
+            "--json",
+        )
+        self.assertEqual(res_create.returncode, 0, msg=res_create.stderr + res_create.stdout)
+        created = json.loads(res_create.stdout)
+        self.assertTrue(created["created"])
+        self.assertEqual(created["mode"], "parent-folder")
+        self.assertEqual(created["docs_dir"], str(docs_dir.resolve()))
+        self.assertIn("bff-api", created["repos"])
+        self.assertFalse((parent / ".git").exists())
+
+        # Attach second repo via --workspace path
+        res_attach = self._run_cli(
+            "workspace", "attach", "web-frontend", str(web_repo),
+            "--workspace", str(parent),
+            "--branch", "main",
+            "--profile", "in-repo-untracked",
+            "--json",
+        )
+        self.assertEqual(res_attach.returncode, 0, msg=res_attach.stderr + res_attach.stdout)
+        attached = json.loads(res_attach.stdout)
+        self.assertTrue(attached["attached"])
+        self.assertEqual(attached["repo"]["alias"], "web-frontend")
+        self.assertEqual(attached["repo"]["storage_profile"], "in-repo-untracked")
+
+        # Auto-discover workspace status from inside an attached repo!
+        res_status = self._run_cli("workspace", "status", "--json", cwd=web_repo)
+        self.assertEqual(res_status.returncode, 0, msg=res_status.stderr + res_status.stdout)
+        status = json.loads(res_status.stdout)
+        self.assertEqual(status["name"], "my-platform")
+        self.assertEqual(status["repo_count"], 2)
+        self.assertEqual(status["clean_repos"], 2)
+        self.assertEqual(status["dirty_repos"], 0)
+
+        # Clean audit exits 0
+        res_audit_ok = self._run_cli("workspace", "audit", "--workspace", str(parent), "--json")
+        self.assertEqual(res_audit_ok.returncode, 0, msg=res_audit_ok.stderr + res_audit_ok.stdout)
+        audit_ok = json.loads(res_audit_ok.stdout)
+        self.assertTrue(audit_ok["ok"])
+        self.assertFalse(audit_ok["workspace_root_is_git_repo"])
+
+        # Reject creating a parent-folder workspace inside a Git repo
+        res_bad_git = self._run_cli("workspace", "create", "illegal", "--dir", str(api_repo))
+        self.assertEqual(res_bad_git.returncode, 2)
+        self.assertIn("WORKSPACE_IS_GIT_REPO", res_bad_git.stderr)
+
+        # Reject conflicting --virtual and --dir
+        res_conflict = self._run_cli("workspace", "create", "bad", "--virtual", "--dir", str(parent))
+        self.assertEqual(res_conflict.returncode, 2)
+
+        # Virtual workspace connecting scattered repos (zero .git in XDG dirs)
+        scattered_a = self.root / "scattered-a" / "payments"
+        scattered_b = self.root / "scattered-b" / "mobile"
+        _init_git_repo(scattered_a, files={"api.yaml": "v: 1\n"})
+        _init_git_repo(scattered_b, files={"app.ts": "export {};\n"})
+
+        res_vcreate = self._run_cli(
+            "workspace", "create", "scattered-ws",
+            "--virtual",
+            "--repo", f"payments={scattered_a}",
+            "--json",
+        )
+        self.assertEqual(res_vcreate.returncode, 0, msg=res_vcreate.stderr + res_vcreate.stdout)
+        vdata = json.loads(res_vcreate.stdout)
+        self.assertEqual(vdata["mode"], "virtual")
+        self.assertEqual(list(self.xdg_data.rglob(".git")), [])
+
+        res_vattach = self._run_cli(
+            "workspace", "attach", "mobile", str(scattered_b),
+            "--workspace", "scattered-ws",
+            "--json",
+        )
+        self.assertEqual(res_vattach.returncode, 0, msg=res_vattach.stderr + res_vattach.stdout)
+
+        # Make mobile missing -> workspace audit exits 1 with REPO_MISSING
+        shutil.rmtree(scattered_b)
+        res_vaudit = self._run_cli("workspace", "audit", "--workspace", "scattered-ws", "--json")
+        self.assertEqual(res_vaudit.returncode, 1, msg=res_vaudit.stderr + res_vaudit.stdout)
+        vaudit = json.loads(res_vaudit.stdout)
+        self.assertFalse(vaudit["ok"])
+        self.assertIn("REPO_MISSING", {f["code"] for f in vaudit["findings"]})
+
+    # ------------------------------------------------------------------
+    # 3. CLI: ref resolve [--materialize] [--json]
+    # ------------------------------------------------------------------
+
+    def test_cli_ref_resolve_and_materialize_immune_to_checked_out_branch(self) -> None:
+        parent = self.root / "ws-ref-cli"
+        parent.mkdir()
+        bff = parent / "bff-api"
+        main_sha = _init_git_repo(
+            bff,
+            files={"src/routes/checkout.ts": "export const contract = 'v1-main';\n"},
+            branch="main",
+        )
+        # Switch bff-api to a WIP branch and leave dirty working tree edits
+        _git(bff, "checkout", "-b", "feature/unrelated")
+        _commit_file(bff, "src/routes/checkout.ts", "export const contract = 'wip';\n", "WIP")
+        (bff / "src/routes/checkout.ts").write_text("export const contract = 'dirty';\n", encoding="utf-8")
+
+        res_ws = self._run_cli(
+            "workspace", "create", "ws-ref-cli",
+            "--dir", str(parent),
+            "--repo", f"bff-api={bff}",
+            "--json",
+        )
+        self.assertEqual(res_ws.returncode, 0, msg=res_ws.stderr)
+
+        custom_state = self.root / "ref-state"
+        res_ref = self._run_cli(
+            "--state-dir", str(custom_state),
+            "ref", "resolve", "bff-api@main:src/routes/checkout.ts",
+            "--workspace", str(parent),
+            "--materialize",
+            "--json",
+        )
+        self.assertEqual(res_ref.returncode, 0, msg=res_ref.stderr + res_ref.stdout)
+        data = json.loads(res_ref.stdout)
+        self.assertEqual(data["resolved_sha"], main_sha)
+        self.assertEqual(data["checked_out_branch"], "feature/unrelated")
+        self.assertEqual(data["content"], "export const contract = 'v1-main';\n")
+        snap = pathlib.Path(data["snapshot_path"])
+        self.assertTrue(snap.is_file())
+        self.assertIn("cross-refs", snap.parts)
+        self.assertEqual(snap.read_text(encoding="utf-8"), data["content"])
+        self.assertEqual(stat.S_IMODE(snap.stat().st_mode) & 0o222, 0)
+
+        # Unversioned cross-repo ref is unconditionally rejected with exit code 2
+        res_invalid = self._run_cli(
+            "ref", "resolve", "bff-api:src/routes/checkout.ts",
+            "--workspace", str(parent),
+        )
+        self.assertEqual(res_invalid.returncode, 2)
+        self.assertIn("INVALID_CROSS_REPO_REF", res_invalid.stderr)
+
+    # ------------------------------------------------------------------
+    # 4. CLI: add-task --repo / --cross-repo-ref + repo-scoped validate-plan / next / claim
+    # ------------------------------------------------------------------
+
+    def test_cli_add_task_and_repo_scoped_validate_next_claim_no_false_collision(self) -> None:
+        repo = self._bootstrap_task_repo(self.root / "coord-board")
+
+        # Invalid unversioned --cross-repo-ref is rejected before touching disk
+        res_bad_ref = self._run_cli(
+            "--root", str(repo),
+            "add-task",
+            "--id", "T99",
+            "--title", "Bad ref task",
+            "--plan-doc", "docs/plans/multi.md",
+            "--repo", "web",
+            "--owned", "src/index.ts",
+            "--cross-repo-ref", "api:src/index.ts",
+            "--verify", "true",
+            "--dod", "ok",
+        )
+        self.assertEqual(res_bad_ref.returncode, 2)
+        self.assertFalse((repo / "docs" / "tasks" / "T99.md").exists())
+
+        # Register T01 (repo=api) and T02 (repo=web) BOTH owning identical `src/index.ts`!
+        res_t01 = self._run_cli(
+            "--root", str(repo),
+            "add-task",
+            "--id", "T01",
+            "--title", "API entry point",
+            "--plan-doc", "docs/plans/multi.md",
+            "--repo", "api",
+            "--owned", "src/index.ts",
+            "--cross-repo-ref", "payments@main:openapi.yaml",
+            "--verify", "true",
+            "--dod", "API compiles",
+        )
+        self.assertEqual(res_t01.returncode, 0, msg=res_t01.stderr + res_t01.stdout)
+
+        res_t02 = self._run_cli(
+            "--root", str(repo),
+            "add-task",
+            "--id", "T02",
+            "--title", "Web entry point",
+            "--plan-doc", "docs/plans/multi.md",
+            "--repo", "web",
+            "--owned", "src/index.ts",
+            "--cross-repo-ref", "api@task/t01:src/index.ts",
+            "--verify", "true",
+            "--dod", "Web compiles",
+        )
+        self.assertEqual(res_t02.returncode, 0, msg=res_t02.stderr + res_t02.stdout)
+
+        # Frontmatter persisted repo and cross_repo_refs cleanly
+        t01_md = (repo / "docs" / "tasks" / "T01.md").read_text(encoding="utf-8")
+        self.assertIn("repo: api", t01_md)
+        self.assertIn("payments@main:openapi.yaml", t01_md)
+        t02_md = (repo / "docs" / "tasks" / "T02.md").read_text(encoding="utf-8")
+        self.assertIn("repo: web", t02_md)
+        self.assertIn("api@task/t01:src/index.ts", t02_md)
+
+        # validate-plan MUST pass with zero false collision across different repos
+        res_val = self._run_cli("--root", str(repo), "validate-plan")
+        self.assertEqual(res_val.returncode, 0, msg=res_val.stderr + res_val.stdout)
+        self.assertTrue(json.loads(res_val.stdout)["valid"])
+
+        # next --json MUST include BOTH T01 and T02 in the same parallel ready wave!
+        res_next = self._run_cli("--root", str(repo), "next", "--json")
+        self.assertEqual(res_next.returncode, 0, msg=res_next.stderr + res_next.stdout)
+        wave = json.loads(res_next.stdout)["ready_wave"]
+        wave_ids = [t["id"] for t in wave]
+        self.assertEqual(wave_ids, ["T01", "T02"])
+        self.assertEqual({t["id"]: t["repo"] for t in wave}, {"T01": "api", "T02": "web"})
+
+        # Claim BOTH T01 and T02 concurrently (--no-worktree) -> zero ownership conflict!
+        res_c1 = self._run_cli("--root", str(repo), "claim", "T01", "--agent", "w-api", "--no-worktree")
+        self.assertEqual(res_c1.returncode, 0, msg=res_c1.stderr + res_c1.stdout)
+        self.assertEqual(json.loads(res_c1.stdout)["lease"]["repo"], "api")
+
+        res_c2 = self._run_cli("--root", str(repo), "claim", "T02", "--agent", "w-web", "--no-worktree")
+        self.assertEqual(res_c2.returncode, 0, msg=res_c2.stderr + res_c2.stdout)
+        self.assertEqual(json.loads(res_c2.stdout)["lease"]["repo"], "web")
+
+        # Adding T03 in the SAME repo (`api`) touching `src/index.ts` STILL fails validation!
+        res_t03 = self._run_cli(
+            "--root", str(repo),
+            "add-task",
+            "--id", "T03",
+            "--title", "Conflicting API entry point",
+            "--plan-doc", "docs/plans/multi.md",
+            "--repo", "api",
+            "--owned", "src/index.ts",
+            "--verify", "true",
+            "--dod", "conflicts",
+        )
+        self.assertEqual(res_t03.returncode, 1)
+        self.assertIn("overlapping owned_paths", res_t03.stderr)
+
+    # ------------------------------------------------------------------
+    # 5. CLI: Coordinated PR cross-links in `deliver` (standard & stealth)
+    # ------------------------------------------------------------------
+
+    def _complete_task_in_worktree(
+        self,
+        repo: pathlib.Path,
+        tid: str,
+        agent: str,
+        rel_file: str,
+        content: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
+        c_res = self._run_cli("--root", str(repo), "claim", tid, "--agent", agent, extra_env=extra_env)
+        self.assertEqual(c_res.returncode, 0, msg=c_res.stderr + c_res.stdout)
+        wt_rel = json.loads(c_res.stdout)["lease"]["worktree_path"]
+        wt_dir = repo / wt_rel
+        target = wt_dir / rel_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        _git(wt_dir, "add", rel_file)
+        _git(wt_dir, "commit", "-m", f"feat: {tid}")
+        v_res = self._run_cli("--root", str(repo), "verify", tid, "--agent", agent, extra_env=extra_env)
+        self.assertEqual(v_res.returncode, 0, msg=v_res.stderr + v_res.stdout)
+        comp = self._run_cli(
+            "--root", str(repo),
+            "complete", tid, "--agent", agent, "--summary", f"{tid} implemented",
+            extra_env=extra_env,
+        )
+        self.assertEqual(comp.returncode, 0, msg=comp.stderr + comp.stdout)
+
+    def test_cli_deliver_coordinated_pr_links_standard_and_stealth(self) -> None:
+        plugin_dir = self.root / "plugins"
+        for stealth in (False, True):
+            with self.subTest(stealth=stealth):
+                label = "stealth" if stealth else "standard"
+                repo = self._bootstrap_task_repo(self.root / f"deliver-{label}", stealth=stealth)
+                mod_name = f"mock_multi_deliver_{label}"
+                provider_uri = self._write_mock_delivery_plugin(plugin_dir, mod_name)
+                record_file = plugin_dir / f"{mod_name}_records.json"
+                extra_env = {"PYTHONPATH": f"{_REPO_SRC}{os.pathsep}{plugin_dir}"}
+
+                # Register T01 (repo=payments) and T02 (repo=bff, depends_on=T01)
+                self.assertEqual(
+                    self._run_cli(
+                        "--root", str(repo),
+                        "add-task", "--id", "T01", "--title", "Add Pix payment intent",
+                        "--plan-doc", "docs/plans/multi.md", "--repo", "payments",
+                        "--owned", "src/payments.ts", "--verify", "true", "--dod", "Pix intent ready",
+                        extra_env=extra_env,
+                    ).returncode,
+                    0,
+                )
+                self.assertEqual(
+                    self._run_cli(
+                        "--root", str(repo),
+                        "add-task", "--id", "T02", "--title", "Expose Pix endpoint in BFF",
+                        "--plan-doc", "docs/plans/multi.md", "--repo", "bff",
+                        "--depends-on", "T01",
+                        "--owned", "src/bff.ts", "--verify", "true", "--dod", "BFF endpoint ready",
+                        extra_env=extra_env,
+                    ).returncode,
+                    0,
+                )
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-m", "Add multi-repo tasks")
+
+                # Complete and deliver T01 first
+                self._complete_task_in_worktree(
+                    repo, "T01", "w1", "src/payments.ts", "export const pix = 1;\n", extra_env=extra_env
+                )
+                d1 = self._run_cli(
+                    "--root", str(repo),
+                    "deliver", "T01", "--delivery-provider", provider_uri,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(d1.returncode, 0, msg=d1.stderr + d1.stdout)
+                d1_json = json.loads(d1.stdout)
+                self.assertEqual(d1_json["pr_number"], 201)
+                self.assertIn("coordinated_prs", d1_json)
+                self.assertEqual(d1_json["coordinated_prs"]["merge_order"], ["T01", "T02"])
+
+                # Switch to stacked_pr so T02 can proceed while T01 PR is open, then deliver T02
+                cfg_path = repo / ".harness" / "config.json"
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg["delivery"]["dependent_policy"] = "stacked_pr"
+                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+                self._complete_task_in_worktree(
+                    repo, "T02", "w2", "src/bff.ts", "export const bff = 2;\n", extra_env=extra_env
+                )
+                d2 = self._run_cli(
+                    "--root", str(repo),
+                    "deliver", "T02", "--base", "main", "--delivery-provider", provider_uri,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(d2.returncode, 0, msg=d2.stderr + d2.stdout)
+                d2_json = json.loads(d2.stdout)
+                self.assertEqual(d2_json["pr_number"], 202)
+                self.assertEqual(d2_json["coordinated_prs"]["merge_order"], ["T01", "T02"])
+
+                records = json.loads(record_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(records), 2)
+                t02_body = records[1]["body"]
+                self.assertIn("### Related Pull Requests", t02_body)
+                self.assertIn("Recommended merge order:", t02_body)
+                self.assertIn("[#201](https://github.com/acme/payments/pull/201)", t02_body)
+                self.assertIn("**(this PR)**", t02_body)
+                self.assertIn("`payments` (#201) -> `bff`", t02_body)
+
+                if stealth:
+                    self.assertTrue(records[1]["stealth"])
+                    self.assertNotIn("Harness-", t02_body)
+                    self.assertNotIn("harness", t02_body.lower())
+                    self.assertNotIn("harness", records[1]["title"].lower())
+                else:
+                    self.assertFalse(records[1]["stealth"])
+                    self.assertIn("Agent Harness", t02_body)
+                    self.assertIn("Harness-Task: T02", t02_body)
 
 
 if __name__ == "__main__":

@@ -244,7 +244,9 @@ def serialize_task_markdown(task: TaskSpec) -> str:
         if key == "metadata" and not value:
             continue
         if key in _OPTIONAL_V2_FRONTMATTER_KEYS:
-            if value is None or value == "" or value == []:
+            if value is None or value == "" or value == [] or value == ():
+                continue
+            if isinstance(value, str) and not value.strip():
                 continue
         if isinstance(value, (list, tuple)):
             if not value:
@@ -638,6 +640,17 @@ def parse_task_markdown(content: str, *, source: str = "<memory>") -> TaskSpec:
         if key not in _STANDARD_SPEC_KEYS:
             metadata[key] = val
 
+    raw_cross_refs = fm.get("cross_repo_refs")
+    if isinstance(raw_cross_refs, str):
+        cleaned_ref = raw_cross_refs.strip()
+        cross_repo_refs_val: tuple[str, ...] = (cleaned_ref,) if cleaned_ref else ()
+    elif isinstance(raw_cross_refs, (list, tuple)):
+        cross_repo_refs_val = tuple(
+            str(r).strip() for r in raw_cross_refs if r is not None and str(r).strip()
+        )
+    else:
+        cross_repo_refs_val = ()
+
     payload: dict[str, Any] = {
         "id": _validate_task_id(str(fm["id"])),
         "title": str(fm["title"]),
@@ -661,8 +674,8 @@ def parse_task_markdown(content: str, *, source: str = "<memory>") -> TaskSpec:
             240 if fm.get("heartbeat_ttl_sec") is None else int(fm["heartbeat_ttl_sec"])
         ),
         "metadata": metadata,
-        "repo": "" if fm.get("repo") is None else str(fm["repo"]),
-        "cross_repo_refs": fm.get("cross_repo_refs") or (),
+        "repo": "" if fm.get("repo") is None else str(fm["repo"]).strip(),
+        "cross_repo_refs": cross_repo_refs_val,
         "workflow_id": "" if fm.get("workflow_id") is None else str(fm["workflow_id"]),
         "pr_url": "" if fm.get("pr_url") is None else str(fm["pr_url"]),
         "pr_number": None if fm.get("pr_number") is None else int(fm["pr_number"]),
@@ -788,8 +801,16 @@ def legacy_task_to_spec(
         timeout_sec=int(raw_task.get("timeout_sec", 900)),
         heartbeat_ttl_sec=int(raw_task.get("heartbeat_ttl_sec", 240)),
         metadata=metadata,
-        repo=str(raw_task.get("repo") or ""),
-        cross_repo_refs=tuple(str(r) for r in (raw_task.get("cross_repo_refs") or ())),
+        repo=str(raw_task.get("repo") or "").strip(),
+        cross_repo_refs=(
+            (str(raw_task["cross_repo_refs"]).strip(),)
+            if isinstance(raw_task.get("cross_repo_refs"), str) and str(raw_task["cross_repo_refs"]).strip()
+            else tuple(
+                str(r).strip()
+                for r in (raw_task.get("cross_repo_refs") or ())
+                if r is not None and str(r).strip()
+            )
+        ),
         workflow_id=str(raw_task.get("workflow_id") or ""),
         pr_url=str((raw_state or {}).get("pr_url") or raw_task.get("pr_url") or ""),
         pr_number=(
