@@ -723,3 +723,129 @@ Print the bundled normative `PROTOCOL.md` specification (or its filesystem path 
 ```bash
 agent-harness protocol [--path]
 ```
+
+---
+
+## Session Handshake, Telemetry & Conformance Commands
+
+### `session`
+
+Parent command group for the vendor-agnostic Runtime Capability Handshake (`runtime-menu-<runtime>.json`) and read-only empirical model telemetry (`events.jsonl`). See [2D Capability Routing & Handshake](../architecture/capability-routing.md) and [`runtime-menu.json` Schema](./schemas.md#11-runtime-menujson-runtime-capability-handshake).
+
+```bash
+agent-harness session <register-menu|show-menu|model-insights> [OPTIONS]
+```
+
+#### `session register-menu`
+
+Validate and persist an ephemeral Runtime Capability Handshake menu at `<state_dir>/runtime-menu-<runtime>.json`. Once registered, `next`, `dispatch-prompt`, and `claim` automatically evaluate 2D capability and budget gates against the menu without requiring hardcoded vendor tables.
+
+```bash
+agent-harness session register-menu --runtime <name> \
+  [--file <path> | --json-data <json>] \
+  [--session-model <model>] [--session-class economy|standard|frontier] \
+  [--session-effort low|medium|high] \
+  [--can-override-effort | --no-override-effort] \
+  [--selector <name:class[:effort]> ...] [--json]
+```
+
+- `--runtime <name>` (required): Runtime identifier (e.g., `claude_code`, `antigravity`, `codex`, `opencode`, `generic`).
+- `--file <path>` / `--json-data <json>`: Load base menu fields from a JSON file or inline JSON string (mutually exclusive; CLI flags overlay on top).
+- `--session-model <model>`: Current parent session model identifier.
+- `--session-class <economy|standard|frontier>`: Parent session model class.
+- `--session-effort <low|medium|high>`: Parent session reasoning effort.
+- `--can-override-effort` / `--no-override-effort`: Advertise whether the runtime can override reasoning effort on subagent dispatch.
+- `--selector <name:class[:effort]>` (repeatable): Register an available selector (e.g., `fast:economy:low`, `balanced:standard`, `deep:frontier:high`, or `inherit`).
+- `--json`: Output structured JSON (`registered`, `runtime`, `path`, `menu`).
+
+#### `session show-menu`
+
+Display registered runtime capability menu(s) from `<state_dir>`.
+
+```bash
+agent-harness session show-menu [--runtime <name>] [--json]
+```
+
+- `--runtime <name>`: Inspect a single runtime's menu; omit to list all registered menus under `<state_dir>`.
+- `--json`: Output structured JSON menu payload.
+
+#### `session model-insights`
+
+Strictly read-only empirical telemetry analyzer scanning `<state_dir>/events.jsonl` to aggregate success, failure, and post-escalation recovery rates per `(model_or_selector, capability_level)` and propose non-mutating reclassifications.
+
+```bash
+agent-harness session model-insights [--min-samples <N>] [--failure-threshold <float>] [--runtime <name>] [--json]
+```
+
+- `--min-samples <N>`: Minimum outcome samples required before emitting reclassification proposals (default: `3`).
+- `--failure-threshold <float>`: Failure rate threshold (`0.0`–`1.0`) for downgrade proposals (default: `0.5`).
+- `--runtime <name>`: Optional runtime whose registered menu enriches `registered_class`.
+- `--json`: Output structured JSON insights report (`mutated` is always `false`).
+
+### `conformance`
+
+Parent command group for the vendor-agnostic Conformance Suite (`C1`–`C6`), objective sandbox grader, headless runner, and Markdown parity report generator. See [Conformance Testing Architecture](../architecture/conformance-testing.md).
+
+```bash
+agent-harness conformance <init-sandbox|grade|run|report> [OPTIONS]
+```
+
+#### `conformance init-sandbox`
+
+Create a disposable conformance sandbox for scenario `C1`–`C6` with isolated XDG directories (never mutates the caller's real `$HOME`).
+
+```bash
+agent-harness conformance init-sandbox <C1|C2|C3|C4|C5|C6> [--dir <path>] [--stealth-profile in-repo-untracked|external-home] [--json]
+```
+
+- `scenario_id`: Target conformance scenario (`C1`–`C6`, case-insensitive).
+- `--dir <path>`: Optional target directory for the sandbox (defaults to a fresh temporary directory).
+- `--stealth-profile <in-repo-untracked|external-home>`: Stealth profile used when initializing scenario `C4` (default: `in-repo-untracked`).
+- `--json`: Output structured `SandboxSpec` JSON metadata and prompt.
+
+#### `conformance grade`
+
+Objectively grade an executed conformance sandbox (`C1`–`C6`) by inspecting Git history, `events.jsonl`, HMAC verification receipts, stealth cleanliness, multi-repo refs, and `RuntimeTelemetryInspector` observations. Exits `0` if all error-severity checks pass, else `1`.
+
+```bash
+agent-harness conformance grade <sandbox_dir> [--scenario C1..C6] [--runtime <name>] [--telemetry <path> ...] [--json]
+```
+
+- `sandbox_dir`: Path to the conformance sandbox directory (or inner repository directory).
+- `--scenario <C1..C6>`: Override scenario ID (auto-detected from `sandbox-meta.json` when omitted).
+- `--runtime <name>`: Runtime identifier recorded in the grade report (default: `generic`).
+- `--telemetry <path>` (repeatable): Optional transcript JSONL, runner log, or directory inspected by `RuntimeTelemetryInspector` (used by `C6`).
+- `--json`: Output structured `ConformanceGrade` JSON.
+
+#### `conformance run`
+
+Execute standardized conformance scenarios (`C1`–`C6`) headlessly against a driver command or initialize all sandboxes in `--dry-run` mode, optionally persisting per-scenario grade JSONs and rendering a Markdown parity report. Exits `0` if all scenarios pass, else `1`.
+
+```bash
+agent-harness conformance run --runtime <name> [--scenarios C1,C2,...] \
+  [--driver-cmd <cmd>] [--results-dir <path>] [--sandboxes-root <path>] \
+  [--out <path>] [--timeout <sec>] [--dry-run] [--json]
+```
+
+- `--runtime <name>` (required): Runtime identifier being evaluated.
+- `--scenarios <C1,C2,...>`: Comma-separated scenario IDs (default: `C1,C2,C3,C4,C5,C6`).
+- `--driver-cmd <cmd>`: Headless driver command template supporting `{sandbox_dir}`, `{repo_dir}`, `{scenario_id}`, `{runtime}`, and `{prompt}` placeholders.
+- `--results-dir <path>`: Directory to persist `<runtime>-<scenario>.json` grade files.
+- `--sandboxes-root <path>`: Optional root directory for generated sandboxes.
+- `--out <path>`: Optional path to write a Markdown parity report (`conformance-report.md`).
+- `--timeout <sec>`: Per-scenario driver timeout in seconds (default: `300`).
+- `--dry-run`: Initialize sandboxes without running a driver or grading.
+- `--json`: Output structured JSON run summary and grades.
+
+#### `conformance report`
+
+Aggregate persisted conformance grade JSON files from `--results <dir>` and render a side-by-side Markdown parity matrix comparing all tested runtimes across `C1`–`C6`.
+
+```bash
+agent-harness conformance report [--results <dir>] [--out <path>] [--title <str>] [--json]
+```
+
+- `--results <dir>`: Directory containing `<runtime>-<scenario>.json` grade files (default: `<state_dir>/conformance`).
+- `--out <path>`: Optional output path for Markdown `conformance-report.md` (prints Markdown to stdout when omitted).
+- `--title <str>`: Custom Markdown report title.
+- `--json`: Output structured JSON summary including rendered Markdown.

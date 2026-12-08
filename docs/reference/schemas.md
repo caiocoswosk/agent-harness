@@ -719,3 +719,104 @@ Used inside `<harness_home>/config.json` (project defaults) and individual stage
 | `delivery.stealth` | boolean | Omit `Harness-*` trailers and branding from PRs and merge commits (auto-enabled in stealth profiles). |
 | `delivery.draft` | boolean | Open PRs in draft state (`pr_open`) when `strategy == "pull-request"`. |
 | `delivery.push` | boolean | Push task branch before `pull-request` or `branch-only` delivery (default: `true`, or `false` under `local-only` lease sync). |
+
+---
+
+## 11. `runtime-menu.json` (Runtime Capability Handshake)
+
+Ephemeral session capability menu persisted by `agent-harness session register-menu` at `<state_dir>/runtime-menu-<runtime>.json` (or `<state_dir>/runtime-menu.json`) and modeled by `RuntimeMenu` / `RuntimeMenuSelector` (`src/agent_harness/core/ports.py`, `src/agent_harness/core/capability.py`). Never tracked in Git.
+
+```json
+{
+  "schema_version": 1,
+  "runtime": "claude_code",
+  "registered_at": "2026-12-08T01:00:00Z",
+  "session_model": "balanced-coder-v2",
+  "session_class": "standard",
+  "session_effort": "medium",
+  "can_override_effort": true,
+  "selectors": [
+    {
+      "name": "fast",
+      "model_class": "economy",
+      "fixed_effort": "low"
+    },
+    {
+      "name": "balanced",
+      "model_class": "standard",
+      "can_override_effort": true
+    },
+    {
+      "name": "deep",
+      "model_class": "frontier",
+      "fixed_effort": "high"
+    },
+    {
+      "name": "inherit",
+      "can_override_effort": true,
+      "is_inherit": true
+    }
+  ]
+}
+```
+
+### `runtime-menu.json` Key Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | integer | Runtime menu schema version (`1`). |
+| `runtime` | string | Normalized runtime identifier (e.g., `"claude_code"`, `"antigravity"`, `"codex"`, `"generic"`). |
+| `registered_at` | string | UTC ISO-8601 timestamp when the handshake menu was registered. |
+| `session_model` | string | Active parent session model identifier (optional; free-form, zero hardcoded vendor names). |
+| `session_class` | string | Active parent session model class (`"economy"` \| `"standard"` \| `"frontier"` \| `""`). |
+| `session_effort` | string | Active parent session reasoning effort (`"low"` \| `"medium"` \| `"high"` \| `""`). |
+| `can_override_effort` | boolean | Whether the host runtime supports overriding reasoning effort per subagent dispatch. |
+| `selectors[]` | list[object] | Available subagent selectors (`name`, optional `model_class`, optional `fixed_effort`, optional `can_override_effort`, optional `is_inherit`). |
+
+---
+
+## 12. `workspace.json` (Multi-Repo Workspace Configuration)
+
+Persisted by `agent-harness workspace create` / `workspace attach` either at `<parent_dir>/.harness/workspace.json` (`mode: "parent-folder"`, where `<parent_dir>` MUST NOT be a Git repository) or at `$XDG_DATA_HOME/agent-harness/workspaces/<name>/workspace.json` (`mode: "virtual"`, indexed in `$XDG_CONFIG_HOME/agent-harness/workspaces.json`). Modeled by `WorkspaceConfig` / `WorkspaceRepo` (`src/agent_harness/core/workspace.py`).
+
+```json
+{
+  "schema_version": 1,
+  "name": "commerce-platform",
+  "mode": "parent-folder",
+  "workspace_root": "/home/engineer/workspaces/commerce-platform",
+  "config_path": "/home/engineer/workspaces/commerce-platform/.harness/workspace.json",
+  "docs_dir": "/home/engineer/workspaces/commerce-platform/docs",
+  "repos": {
+    "api-repo": {
+      "alias": "api-repo",
+      "path": "/home/engineer/workspaces/commerce-platform/api-repo",
+      "default_branch": "main",
+      "storage_profile": "in-repo-tracked",
+      "remote_url": "git@github.com:acme/api-repo.git"
+    },
+    "front-repo": {
+      "alias": "front-repo",
+      "path": "/home/engineer/workspaces/commerce-platform/front-repo",
+      "default_branch": "main",
+      "storage_profile": "in-repo-untracked",
+      "remote_url": "git@github.com:acme/front-repo.git"
+    }
+  },
+  "created_at": "2026-12-08T01:00:00Z",
+  "updated_at": "2026-12-08T01:05:00Z"
+}
+```
+
+### `workspace.json` Key Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | integer | Workspace schema version (`1`). |
+| `name` | string | Workspace display name. |
+| `mode` | string | `"parent-folder"` (sibling repos under a non-Git parent directory) or `"virtual"` (scattered repos under XDG data/config dirs). |
+| `workspace_root` | string | Absolute path to the parent directory (or virtual workspace directory). Must NEVER contain a `.git` repo. |
+| `config_path` | string | Absolute path to this `workspace.json` file. |
+| `docs_dir` | string | Shared documentation directory for cross-repo plans and architecture specs. |
+| `repos` | mapping | Map of repository alias (`^[A-Za-z0-9][A-Za-z0-9._-]*$`) to `{alias, path, default_branch, storage_profile, remote_url?, metadata?}`. |
+| `created_at` / `updated_at` | string | UTC ISO-8601 timestamps for workspace creation and last modification. |
